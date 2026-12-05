@@ -1,1 +1,35 @@
 # chimera-auto-cover
+
+Converts an audio or video file into a singing cover synthesized by the [CHIMERA](https://github.com/jamesondh/chimera-vocal-synth) physical vocal-tract model, keeping the original instrumental track.
+
+Work in progress. Currently only the Rust renderer (`crates/chimera-render`) and a minimal Python CLI are implemented.
+
+## Planned Pipeline
+
+1. **Ingest:** Demux audio from input audio or video files via `ffmpeg`.
+2. **Separate:** Isolate dry lead vocals and instrumental backing track.
+3. **Analyze:** Extract 100 Hz continuous pitch (`F0`), loudness/breath envelope, and English/German lyrics with word timestamps.
+4. **Plan (`SongIR`):** Convert English and German lyrics to CHIMERA-compatible IPA syllables and combine them with the pitch/breath curves in a versioned JSON intermediate representation.
+5. **Synthesize (`chimera-render`):** Render dry vocals (and optional `.tele` vocal-tract telemetry) using the `chimera` Rust engine.
+6. **Mix & Remux:** Apply post-synthesis EQ/compression/reverb, match loudness to the instrumental, and remux with the original video stream if present.
+
+## Requirements
+
+- **Rust** (`>= 1.88`, tested with `1.100.0`)
+- **Python 3.12** via `uv`
+- **`ffmpeg`** and **`libsndfile1`** (included in the devcontainer)
+
+## Quick Check (Rust Renderer)
+
+Build and run the English + German synthesis smoke test:
+
+```bash
+cargo test --release --locked
+```
+
+## Legal & Attribution
+
+- This is an independent, unofficial project built on top of `chimera` and is not affiliated with or endorsed by Jameson Hodge.
+- Code in this repository is licensed under the [MIT License](LICENSE).
+- See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for upstream `chimera` license notices and [MODELS_AND_LICENSES.md](MODELS_AND_LICENSES.md) for locally downloaded ML model terms.
+- You are responsible for ensuring you have the necessary rights to any audio, video, or lyrics you process or publish.

@@ -221,3 +221,31 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Rust build artifacts
+/target/
+
+# Model weights and local caches
+*.pt
+*.pth
+*.onnx
+*.safetensors
+*.ckpt
+*.bin
+.models/
+models/
+
+# Audio, video, and telemetry outputs
+*.wav
+*.mp3
+*.flac
+*.m4a
+*.ogg
+*.mp4
+*.mkv
+*.webm
+*.tele
+!tests/fixtures/public_domain/*.wav
+
+# Environment files
+.env*

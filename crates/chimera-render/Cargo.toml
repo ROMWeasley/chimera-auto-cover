@@ -1,0 +1,10 @@
+[package]
+name = "chimera-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chimera = { git = "https://github.com/jamesondh/chimera-vocal-synth.git", rev = "bd269c5d13e9dd04c099eec5fff769ccc5f52c43" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

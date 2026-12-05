@@ -1,0 +1,8 @@
+{
+  "rust-analyzer.linkedProjects": ["./Cargo.toml"],
+  "rust-analyzer.cargo.buildScripts.enable": false,
+  "rust-analyzer.procMacro.enable": true,
+  "task.allowAutomaticTasks": "off",
+  "npm.autoDetect": "off",
+  "telemetry.telemetryLevel": "off"
+}
