@@ -2,7 +2,7 @@
 
 Converts an audio or video file into a singing cover synthesized by the [CHIMERA](https://github.com/jamesondh/chimera-vocal-synth) physical vocal-tract model, keeping the original instrumental track.
 
-Work in progress. Currently only the Rust renderer (`crates/chimera-render`) and a minimal Python CLI are implemented.
+Work in progress. Currently the Rust renderer (`crates/chimera-render`), `SongIR` v1 schema, Stage 0 `ffmpeg` ingest/remux, and CLI entrypoints are implemented.
 
 ## Planned Pipeline
 
@@ -16,15 +16,16 @@ Work in progress. Currently only the Rust renderer (`crates/chimera-render`) and
 ## Requirements
 
 - **Rust** (`>= 1.88`, tested with `1.100.0`)
-- **Python 3.12** via `uv`
+- **Python 3.12–3.14** via `uv`
 - **`ffmpeg`** and **`libsndfile1`** (included in the devcontainer)
 
-## Quick Check (Rust Renderer)
+## Quick Check
 
-Build and run the English + German synthesis smoke test:
+Build and run the Rust synthesis tests and Python test suite:
 
 ```bash
 cargo test --release --locked
+uv sync --locked && uv run pytest
 ```
 
 ## Legal & Attribution

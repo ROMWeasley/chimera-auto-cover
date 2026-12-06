@@ -249,3 +249,8 @@ models/
 
 # Environment files
 .env*
+
+# Crash dumps and compiler ICE logs
+core
+core.*
+rustc-ice-*.txt

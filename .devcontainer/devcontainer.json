@@ -14,6 +14,7 @@
         "rust-analyzer.linkedProjects": ["./Cargo.toml"],
         "rust-analyzer.cargo.buildScripts.enable": false,
         "rust-analyzer.procMacro.enable": true,
+        "rust-analyzer.numThreads": 2,
         "task.allowAutomaticTasks": "off",
         "npm.autoDetect": "off",
         "telemetry.telemetryLevel": "off"
@@ -22,6 +23,9 @@
   },
   "containerEnv": {
     "CARGO_BUILD_JOBS": "2",
+    "OPENBLAS_NUM_THREADS": "2",
+    "OMP_NUM_THREADS": "2",
+    "RAYON_NUM_THREADS": "2",
     "DO_NOT_TRACK": "1",
     "HF_HUB_DISABLE_TELEMETRY": "1",
     "DISABLE_TELEMETRY": "1",
@@ -36,6 +40,7 @@
     "--cap-drop=ALL",
     "--memory=8g",
     "--memory-swap=8g",
-    "--pids-limit=256"
+    "--pids-limit=1024",
+    "--ulimit=core=0"
   ]
 }
