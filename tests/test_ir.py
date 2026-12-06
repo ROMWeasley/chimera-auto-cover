@@ -132,7 +132,15 @@ def test_render_song_ir_bilingual_and_tele(tmp_path: Path) -> None:
     out_tele = tmp_path / "chimera.tele"
     req_copy = tmp_path / "render_request.json"
 
-    render_song_ir(ir, out_wav, tele_path=out_tele, keep_request_path=req_copy)
+    updates: list[tuple[int, int]] = []
+    render_song_ir(
+        ir,
+        out_wav,
+        tele_path=out_tele,
+        keep_request_path=req_copy,
+        on_progress=lambda d, t: updates.append((d, t)),
+    )
+    assert updates and updates[0][0] == 0 and updates[-1][0] == updates[-1][1]
 
     assert req_copy.is_file()
     samples, sr = sf.read(out_wav, dtype="float32")

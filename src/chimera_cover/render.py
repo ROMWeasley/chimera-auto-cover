@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
+from chimera_cover._proc import run_streaming_subprocess
 from chimera_cover.ir import SongIR
+
+_PROGRESS_RE = re.compile(r"^progress (\d+) (\d+)$")
 
 
 class RenderError(RuntimeError):
@@ -37,6 +42,7 @@ def render_request_file(
     tele_path: str | Path | None = None,
     float_pcm: bool = False,
     timeout_sec: float = 600.0,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> Path:
     """Execute chimera-render on an existing RenderRequest JSON file."""
     req_file = Path(request_path)
@@ -55,20 +61,46 @@ def render_request_file(
     if float_pcm:
         cmd.append("--float")
 
+    if on_progress is None:
+        try:
+            proc = subprocess.run(
+                cmd,
+                shell=False,
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RenderError(f"chimera-render timed out after {timeout_sec}s") from exc
+
+        if proc.returncode != 0:
+            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+            raise RenderError(f"chimera-render failed: {detail}")
+        return out_file
+
+    cmd.append("--progress")
+    err_lines: list[str] = []
+
+    def _on_line(line: str) -> None:
+        match = _PROGRESS_RE.match(line.strip())
+        if match is not None:
+            on_progress(int(match.group(1)), int(match.group(2)))
+        elif line.strip():
+            err_lines.append(line.strip())
+
     try:
-        proc = subprocess.run(
+        res = run_streaming_subprocess(
             cmd,
-            shell=False,
-            capture_output=True,
-            text=True,
-            timeout=timeout_sec,
-            check=False,
+            stream="stderr",
+            timeout_sec=timeout_sec,
+            on_line=_on_line,
         )
     except subprocess.TimeoutExpired as exc:
         raise RenderError(f"chimera-render timed out after {timeout_sec}s") from exc
 
-    if proc.returncode != 0:
-        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+    if res.returncode != 0:
+        detail = "\n".join(err_lines).strip() or res.other_output.strip() or f"exit code {res.returncode}"
         raise RenderError(f"chimera-render failed: {detail}")
     return out_file
 
@@ -81,6 +113,7 @@ def render_song_ir(
     float_pcm: bool = False,
     keep_request_path: str | Path | None = None,
     timeout_sec: float = 600.0,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> Path:
     """Validate a SongIR, export its RenderRequest JSON, and render via chimera-render."""
     payload = json.dumps(song_ir.to_render_request(), ensure_ascii=False)
@@ -94,6 +127,7 @@ def render_song_ir(
             tele_path=tele_path,
             float_pcm=float_pcm,
             timeout_sec=timeout_sec,
+            on_progress=on_progress,
         )
 
     with tempfile.TemporaryDirectory(prefix="chimera_render_") as tmp_dir:
@@ -105,4 +139,5 @@ def render_song_ir(
             tele_path=tele_path,
             float_pcm=float_pcm,
             timeout_sec=timeout_sec,
+            on_progress=on_progress,
         )

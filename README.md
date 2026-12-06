@@ -31,10 +31,13 @@ uv sync --locked && uv run pytest
 ## Stage 0–1 CLI Usage
 
 ```bash
+uv run chimera-cover probe input.mp4
 uv run chimera-cover ingest input.mp4 ./work
 uv run chimera-cover models download uvr-mdx-voc-ft
 uv run chimera-cover separate ./work/audio_48k.wav ./work
 ```
+
+Pass `-q`/`--quiet` or `--no-color` (before or after any subcommand) for minimal output or plain-text logs.
 
 ## Legal & Attribution
 

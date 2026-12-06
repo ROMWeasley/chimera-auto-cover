@@ -140,17 +140,38 @@ def test_download_verify_idempotency_and_corrupt_cleanup(
 
     cache_dir = tmp_path / "models"
     opener = _FakeOpener(payload)
-    dest = download_model("test-mdx", models_dir=cache_dir, _opener=opener)  # type: ignore[arg-type]
+    dl_updates: list[tuple[int, int]] = []
+    dl_statuses: list[str] = []
+    dest = download_model(
+        "test-mdx",
+        models_dir=cache_dir,
+        _opener=opener,  # type: ignore[arg-type]
+        on_progress=lambda d, t: dl_updates.append((d, t)),
+        on_status=dl_statuses.append,
+    )
     assert dest == cache_dir.resolve() / "test_mdx.onnx"
     assert dest.is_file()
     assert stat.S_IMODE(dest.stat().st_mode) == 0o644
     assert [p.name for p in cache_dir.iterdir()] == ["test_mdx.onnx"]
     assert opener.calls == 1
+    assert dl_statuses == ["downloading"]
+    assert dl_updates[0] == (0, len(payload))
+    assert dl_updates[-1] == (len(payload), len(payload))
 
     # Second call without --force verifies locally and skips network.
-    dest2 = download_model("test-mdx", models_dir=cache_dir, _opener=opener)  # type: ignore[arg-type]
+    ver_updates: list[tuple[int, int]] = []
+    ver_statuses: list[str] = []
+    dest2 = download_model(
+        "test-mdx",
+        models_dir=cache_dir,
+        _opener=opener,  # type: ignore[arg-type]
+        on_progress=lambda d, t: ver_updates.append((d, t)),
+        on_status=ver_statuses.append,
+    )
     assert dest2 == dest
     assert opener.calls == 1
+    assert ver_statuses == ["verifying_cached"]
+    assert ver_updates[-1] == (len(payload), len(payload))
 
     # Mismatched SHA-256 must fail and clean up any temp files.
     bad_dir = tmp_path / "models_bad_hash"

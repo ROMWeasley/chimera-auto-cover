@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import argparse
+import json
+import math
+import struct
 import sys
+import time
 from pathlib import Path
 
+import soundfile as sf
+
 from chimera_cover import __version__
-from chimera_cover.ingest import IngestError, ingest_media
-from chimera_cover.ir import DEFAULT_SAMPLE_RATE, load_song_ir
+from chimera_cover.ingest import IngestError, MediaInfo, ingest_media, probe_media
+from chimera_cover.ir import DEFAULT_SAMPLE_RATE, SongIR, load_song_ir
 from chimera_cover.models import (
     DEFAULT_VOCAL_MODEL,
     ModelError,
@@ -20,37 +26,77 @@ from chimera_cover.models import (
     verify_model,
 )
 from chimera_cover.render import RenderError, find_renderer, render_request_file, render_song_ir
-from chimera_cover.separate import SeparationError, separate_audio
+from chimera_cover.separate import AudioStats, SeparationError, compute_audio_stats, separate_audio
+from chimera_cover.ui import (
+    ProgressBar,
+    TerminalUI,
+    format_bitrate,
+    format_bytes,
+    format_db,
+    format_duration,
+    format_hz,
+    sanitize_text,
+)
+
+
+def _common_flags_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Suppress progress bars and verbose metadata cards",
+    )
+    common.add_argument(
+        "--no-color",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Disable ANSI color output",
+    )
+    return common
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="chimera-cover")
+    common = _common_flags_parser()
+    parser = argparse.ArgumentParser(prog="chimera-cover", parents=[common])
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("version", help="Print package version")
+    sub.add_parser("version", parents=[common], help="Print package version")
 
-    ingest_p = sub.add_parser("ingest", help="Probe and extract normalized WAV audio into a work dir")
+    probe_p = sub.add_parser("probe", parents=[common], help="Inspect local audio or video file metadata")
+    probe_p.add_argument("input_media", type=Path, help="Input local audio or video file")
+
+    ingest_p = sub.add_parser("ingest", parents=[common], help="Probe and extract normalized WAV audio into a work dir")
     ingest_p.add_argument("input_media", type=Path, help="Input local audio or video file")
     ingest_p.add_argument("work_dir", type=Path, help="Output directory for audio_48k.wav and media_info.json")
     ingest_p.add_argument("--sample-rate", type=int, default=DEFAULT_SAMPLE_RATE, help="Target sample rate (Hz)")
     ingest_p.add_argument("--channels", type=int, default=2, choices=(1, 2), help="Target channel count")
 
-    models_p = sub.add_parser("models", help="List, download, or verify pinned ONNX models")
+    models_p = sub.add_parser("models", parents=[common], help="List, download, or verify pinned ONNX models")
     models_sub = models_p.add_subparsers(dest="models_command", required=True)
 
-    models_list_p = models_sub.add_parser("list", help="List registered models and local cache status")
+    models_list_p = models_sub.add_parser(
+        "list", parents=[common], help="List registered models and local cache status"
+    )
     models_list_p.add_argument("--models-dir", type=Path, default=None, help="Override local model cache directory")
 
-    models_dl_p = models_sub.add_parser("download", help="Download and SHA-256-verify a pinned ONNX model")
+    models_dl_p = models_sub.add_parser(
+        "download", parents=[common], help="Download and SHA-256-verify a pinned ONNX model"
+    )
     models_dl_p.add_argument("model_id", help="Registered model ID (see: chimera-cover models list)")
     models_dl_p.add_argument("--models-dir", type=Path, default=None, help="Override local model cache directory")
     models_dl_p.add_argument("--force", action="store_true", help="Re-download even if a file already exists")
 
-    models_ver_p = models_sub.add_parser("verify", help="Verify locally cached model SHA-256 checksums")
+    models_ver_p = models_sub.add_parser(
+        "verify", parents=[common], help="Verify locally cached model SHA-256 checksums"
+    )
     models_ver_p.add_argument("model_id", nargs="?", default=None, help="Optional specific model ID to verify")
     models_ver_p.add_argument("--models-dir", type=Path, default=None, help="Override local model cache directory")
 
-    sep_p = sub.add_parser("separate", help="Separate WAV audio into vocals.wav and instrumental.wav offline")
+    sep_p = sub.add_parser(
+        "separate", parents=[common], help="Separate WAV audio into vocals.wav and instrumental.wav offline"
+    )
     sep_p.add_argument("input_wav", type=Path, help="Input mono or stereo WAV file")
     sep_p.add_argument("work_dir", type=Path, help="Output directory for vocals.wav and instrumental.wav")
     sep_p.add_argument("--model", default=DEFAULT_VOCAL_MODEL, help="Vocal separation model ID")
@@ -59,13 +105,17 @@ def build_parser() -> argparse.ArgumentParser:
     sep_p.add_argument("--overlap", type=float, default=0.25, help="Chunk overlap ratio in [0.0, 0.75]")
     sep_p.add_argument("--threads", type=int, default=2, help="ONNX Runtime intra-op CPU threads (1-4)")
 
-    render_ir_p = sub.add_parser("render-ir", help="Render a RenderRequest JSON via chimera-render")
+    render_ir_p = sub.add_parser(
+        "render-ir", parents=[common], help="Render a RenderRequest JSON via chimera-render"
+    )
     render_ir_p.add_argument("request", type=Path, help="Path to RenderRequest JSON")
     render_ir_p.add_argument("out_wav", type=Path, help="Output WAV path")
     render_ir_p.add_argument("--tele", type=Path, default=None, help="Optional output .tele path")
     render_ir_p.add_argument("--float", dest="float_pcm", action="store_true", help="Write 32-bit float WAV")
 
-    render_song_p = sub.add_parser("render-song", help="Validate and render a SongIR JSON via chimera-render")
+    render_song_p = sub.add_parser(
+        "render-song", parents=[common], help="Validate and render a SongIR JSON via chimera-render"
+    )
     render_song_p.add_argument("song_ir", type=Path, help="Path to SongIR v1 JSON")
     render_song_p.add_argument("out_wav", type=Path, help="Output WAV path")
     render_song_p.add_argument("--tele", type=Path, default=None, help="Optional output .tele path")
@@ -74,112 +124,563 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _handle_models(args: argparse.Namespace) -> int:
+def _channel_label(channels: int | None) -> str:
+    if channels == 1:
+        return "mono"
+    if channels == 2:
+        return "stereo"
+    if channels is not None:
+        return f"{channels}ch"
+    return "unknown ch"
+
+
+def _format_audio_stream(info: MediaInfo) -> str:
+    if not info.has_audio:
+        return "none"
+    parts = [info.audio_codec or "unknown"]
+    if info.audio_sample_rate is not None:
+        parts.append(format_hz(info.audio_sample_rate))
+    parts.append(_channel_label(info.audio_channels))
+    if info.audio_bit_rate is not None:
+        parts.append(format_bitrate(info.audio_bit_rate))
+    return ", ".join(parts)
+
+
+def _format_video_stream(info: MediaInfo) -> str:
+    if not info.has_video:
+        return "none (audio only)"
+    parts = [info.video_codec or "unknown"]
+    if info.video_width is not None and info.video_height is not None:
+        parts.append(f"{info.video_width}x{info.video_height}")
+    if info.video_fps is not None:
+        fps_str = f"{info.video_fps:.2f}".rstrip("0").rstrip(".")
+        parts.append(f"{fps_str} fps")
+    return ", ".join(parts)
+
+
+def _format_stats_summary(stats: AudioStats) -> str:
+    parts: list[str] = []
+    if stats.file_size_bytes is not None:
+        parts.append(format_bytes(stats.file_size_bytes))
+    parts.append(f"peak {format_db(stats.peak_dbfs)}")
+    parts.append(f"rms {format_db(stats.rms_dbfs)}")
+    parts.append(f"active {stats.active_ratio * 100.0:.0f}%")
+    return " | ".join(parts)
+
+
+def _print_media_info(ui: TerminalUI, info: MediaInfo) -> None:
+    name = Path(info.source_path).name
+    size_str = f" ({format_bytes(info.file_size_bytes)})" if info.file_size_bytes is not None else ""
+    fmt_parts = [info.format_name or "unknown"]
+    if info.bit_rate is not None:
+        fmt_parts.append(format_bitrate(info.bit_rate))
+
+    ui.section("Media Info")
+    ui.kv_block(
+        [
+            ("File", f"{name}{size_str}"),
+            ("Container", " | ".join(fmt_parts)),
+            ("Duration", format_duration(info.duration_sec)),
+            ("Audio", _format_audio_stream(info)),
+            ("Video", _format_video_stream(info)),
+        ]
+    )
+
+
+def _print_song_ir_summary(ui: TerminalUI, ir: SongIR) -> None:
+    note_count = sum(len(p.notes) for p in ir.phrases)
+    body_desc = f"female={ir.voice.body.female:.2f}, child={ir.voice.body.child:.2f}"
+    if ir.voice.epilarynx is not None:
+        body_desc += f", epilarynx={ir.voice.epilarynx:.2f}"
+
+    rows: list[tuple[str, object]] = [
+        ("Duration", f"{format_duration(ir.duration_sec)} @ {format_hz(ir.sample_rate)}"),
+        ("Language", ir.language),
+    ]
+    if ir.bpm is not None:
+        rows.append(("Tempo", f"{ir.bpm:.1f} BPM"))
+    rows.extend(
+        [
+            ("Voice", body_desc),
+            ("Content", f"{len(ir.phrases)} phrases, {note_count} notes, {len(ir.words)} words"),
+        ]
+    )
+    if ir.frames is not None:
+        hz_rate = ir.sample_rate / ir.frames.hop_samples
+        f0_vals = [x for x in (ir.frames.f0_hz or []) if math.isfinite(x) and x > 0.0]
+        if f0_vals:
+            f0_desc = (
+                f"{len(f0_vals)} frames @ {hz_rate:.1f} Hz "
+                f"({min(f0_vals):.1f}-{max(f0_vals):.1f} Hz)"
+            )
+        else:
+            f0_desc = f"hop={ir.frames.hop_samples} ({hz_rate:.1f} Hz)"
+        rows.append(("Frames", f0_desc))
+
+    ui.section("SongIR Summary")
+    ui.kv_block(rows)
+
+
+def _format_bytes_pair(done: float, total: float | None) -> str:
+    done_str = format_bytes(int(done))
+    if total is not None and total > 0:
+        return f"{done_str} / {format_bytes(int(total))}"
+    return done_str
+
+
+def _format_bytes_rate(done: float, elapsed: float) -> str:
+    if elapsed <= 0.05 or done <= 0.0:
+        return ""
+    mb_per_s = (done / 1_000_000.0) / elapsed
+    return f"{mb_per_s:.1f} MB/s"
+
+
+def _format_sec_pair(done: float, total: float | None) -> str:
+    if total is not None and total > 0.0:
+        return f"{done:.1f}s / {total:.1f}s"
+    return f"{done:.1f}s"
+
+
+def _format_realtime_rate(done_sec: float, elapsed: float) -> str:
+    if elapsed <= 0.05 or done_sec <= 0.0:
+        return ""
+    return f"{done_sec / elapsed:.1f}x"
+
+
+def _handle_probe(args: argparse.Namespace, ui: TerminalUI) -> int:
+    info = probe_media(args.input_media)
+    if ui.quiet:
+        size_part = f" | {format_bytes(info.file_size_bytes)}" if info.file_size_bytes is not None else ""
+        print(
+            sanitize_text(
+                f"{Path(info.source_path).name}: {format_duration(info.duration_sec)}"
+                f"{size_part} | audio={_format_audio_stream(info)} | video={_format_video_stream(info)}"
+            )
+        )
+        return 0
+    _print_media_info(ui, info)
+    return 0
+
+
+def _handle_ingest(args: argparse.Namespace, ui: TerminalUI) -> int:
+    info = probe_media(args.input_media)
+    _print_media_info(ui, info)
+
+    t0 = time.monotonic()
+    with ui.progress(
+        "Extracting audio",
+        total=info.duration_sec,
+        format_amount=_format_sec_pair,
+        format_rate=_format_realtime_rate,
+    ) as bar:
+        res = ingest_media(
+            args.input_media,
+            args.work_dir,
+            sample_rate=args.sample_rate,
+            channels=args.channels,
+            on_progress=lambda done, total: bar.update(done, total),
+        )
+        bar.finish()
+
+    if ui.quiet:
+        print(f"ingested {res.info.duration_sec:.2f}s -> {sanitize_text(res.audio_wav_path)}")
+        return 0
+
+    elapsed = time.monotonic() - t0
+    wav_size = res.audio_wav_path.stat().st_size if res.audio_wav_path.is_file() else 0
+    ui.section("Ingest Output")
+    ui.kv_block(
+        [
+            (
+                "Audio WAV",
+                f"{res.audio_wav_path} ({format_bytes(wav_size)}, "
+                f"{format_hz(args.sample_rate)}, {_channel_label(args.channels)}, float32)",
+            ),
+            ("Media JSON", str(res.media_info_path)),
+            ("Elapsed", format_duration(elapsed)),
+        ]
+    )
+    return 0
+
+
+def _handle_models(args: argparse.Namespace, ui: TerminalUI) -> int:
     if args.models_command == "list":
+        cache_dir = default_models_dir(args.models_dir)
+        if not ui.quiet:
+            ui.section("Registered Models")
+            ui.kv("Cache dir", str(cache_dir), label_width=13)
         for spec in list_models():
             status, path = model_local_status(spec.model_id, models_dir=args.models_dir)
-            size_mb = spec.size_bytes / 1_000_000
+            if ui.quiet:
+                print(
+                    sanitize_text(
+                        f"{spec.model_id}\t{spec.stage}\t{format_bytes(spec.size_bytes)}\t{status}\t{path}"
+                    )
+                )
+                continue
+            print()
             print(
-                f"{spec.model_id}\t{spec.stage}\t{size_mb:.1f} MB\t{status}\t{path}\n"
-                f"  attribution: {spec.attribution}\n"
-                f"  caveat: {spec.usage_caveat}"
+                sanitize_text(f"{spec.model_id} ")
+                + ui.badge(status)
+                + sanitize_text(f"  ({spec.stage}, {format_bytes(spec.size_bytes)})")
+            )
+            ui.kv_block(
+                [
+                    ("File", spec.filename),
+                    (
+                        "MDX params",
+                        f"{format_hz(spec.mdx.sample_rate)}, n_fft={spec.mdx.n_fft}, "
+                        f"hop={spec.mdx.hop_length}, dim_f={spec.mdx.dim_f}, dim_t={spec.mdx.dim_t}",
+                    ),
+                    ("Path", str(path)),
+                    ("Attribution", spec.attribution),
+                    ("Caveat", spec.usage_caveat),
+                ]
             )
         return 0
 
     if args.models_command == "download":
         spec = get_model_spec(args.model_id)
-        print(f"model: {spec.model_id} ({spec.filename})")
-        print(f"attribution: {spec.attribution}")
-        print(f"license: {spec.license_note}")
-        print(f"caveat: {spec.usage_caveat}")
-        dest = download_model(
-            args.model_id,
-            models_dir=args.models_dir,
-            force=args.force,
+        if not ui.quiet:
+            ui.section("Model Download")
+            ui.kv_block(
+                [
+                    ("Model ID", spec.model_id),
+                    ("File", f"{spec.filename} ({format_bytes(spec.size_bytes)})"),
+                    ("Stage", spec.stage),
+                    ("Attribution", spec.attribution),
+                    ("License", spec.license_note),
+                    ("Caveat", spec.usage_caveat),
+                ]
+            )
+
+        t0 = time.monotonic()
+        active_bar: ProgressBar | None = None
+
+        def _on_status(status: str) -> None:
+            nonlocal active_bar
+            if active_bar is not None:
+                active_bar.finish()
+            label = (
+                f"Verifying cached {spec.model_id}"
+                if status == "verifying_cached"
+                else f"Downloading {spec.model_id}"
+            )
+            active_bar = ui.progress(
+                label,
+                total=float(spec.size_bytes),
+                format_amount=_format_bytes_pair,
+                format_rate=_format_bytes_rate,
+            )
+            active_bar.__enter__()
+
+        def _on_progress(done: int, total: int) -> None:
+            if active_bar is not None:
+                active_bar.update(float(done), float(total))
+
+        try:
+            dest = download_model(
+                args.model_id,
+                models_dir=args.models_dir,
+                force=args.force,
+                on_status=_on_status,
+                on_progress=_on_progress,
+            )
+            if active_bar is not None:
+                active_bar.finish()
+        except BaseException:
+            if active_bar is not None:
+                active_bar.__exit__(*sys.exc_info())
+            raise
+
+        elapsed = time.monotonic() - t0
+        if ui.quiet:
+            print(f"verified: {sanitize_text(dest)}")
+            return 0
+        ui.kv_block(
+            [
+                ("SHA-256", f"{spec.sha256[:16]}... (verified)"),
+                ("Saved to", str(dest)),
+                ("Elapsed", format_duration(elapsed)),
+            ]
         )
-        print(f"verified: {dest}")
         return 0
 
     if args.models_command == "verify":
+        def _verify_with_bar(model_id: str) -> Path:
+            spec = get_model_spec(model_id)
+            with ui.progress(
+                f"Verifying {model_id}",
+                total=float(spec.size_bytes),
+                format_amount=_format_bytes_pair,
+                format_rate=_format_bytes_rate,
+            ) as bar:
+                dest = verify_model(
+                    model_id,
+                    models_dir=args.models_dir,
+                    on_progress=lambda done, total: bar.update(float(done), float(total)),
+                )
+                bar.finish()
+                return dest
+
         if args.model_id is not None:
-            dest = verify_model(args.model_id, models_dir=args.models_dir)
-            print(f"verified {args.model_id}: {dest}")
+            dest = _verify_with_bar(args.model_id)
+            spec = get_model_spec(args.model_id)
+            print(sanitize_text(f"verified {args.model_id} (sha256:{spec.sha256[:12]}...): {dest}"))
             return 0
 
         verified_any = False
         for spec in list_models():
             status, _ = model_local_status(spec.model_id, models_dir=args.models_dir)
             if status != "missing":
-                dest = verify_model(spec.model_id, models_dir=args.models_dir)
-                print(f"verified {spec.model_id}: {dest}")
+                dest = _verify_with_bar(spec.model_id)
+                print(sanitize_text(f"verified {spec.model_id} (sha256:{spec.sha256[:12]}...): {dest}"))
                 verified_any = True
         if not verified_any:
             cache_dir = default_models_dir(args.models_dir)
-            print(f"no models installed in {cache_dir}")
+            print(sanitize_text(f"no models installed in {cache_dir}"))
         return 0
 
     return 1
 
 
+def _handle_separate(args: argparse.Namespace, ui: TerminalUI) -> int:
+    active_bar: ProgressBar | None = None
+    active_stage: str | None = None
+
+    def _close_bar() -> None:
+        nonlocal active_bar, active_stage
+        if active_bar is not None:
+            active_bar.finish()
+            active_bar = None
+            active_stage = None
+
+    def _on_stage(stage: str, message: str) -> None:
+        nonlocal active_bar, active_stage
+        _close_bar()
+        if stage in ("separate", "dereverb"):
+            label = (
+                f"Separating ({args.model})"
+                if stage == "separate"
+                else f"De-reverbing ({args.dereverb})"
+            )
+            active_stage = stage
+            active_bar = ui.progress(
+                label,
+                unit="chunks",
+                format_rate=lambda done, elapsed: f"{elapsed / done:.2f}s/chunk" if done > 0 else "",
+            )
+            active_bar.__enter__()
+        else:
+            ui.step(message)
+
+    def _on_progress(stage: str, done: int, total: int) -> None:
+        if active_bar is not None and active_stage == stage:
+            active_bar.update(float(done), float(total))
+            if total > 0 and done >= total:
+                _close_bar()
+
+    try:
+        res = separate_audio(
+            args.input_wav,
+            args.work_dir,
+            model_id=args.model,
+            dereverb_model_id=args.dereverb,
+            models_dir=args.models_dir,
+            overlap=args.overlap,
+            num_threads=args.threads,
+            on_stage=_on_stage,
+            on_progress=_on_progress,
+        )
+        _close_bar()
+    except BaseException:
+        if active_bar is not None:
+            active_bar.__exit__(*sys.exc_info())
+        raise
+
+    if ui.quiet:
+        print(f"vocals -> {sanitize_text(res.vocals_path)}")
+        print(f"instrumental -> {sanitize_text(res.instrumental_path)}")
+        if res.vocals_wet_path is not None:
+            print(f"vocals_wet -> {sanitize_text(res.vocals_wet_path)}")
+        return 0
+
+    duration_sec = res.num_samples / res.sample_rate
+    rows: list[tuple[str, object]] = [
+        ("Duration", f"{format_duration(duration_sec)} @ {format_hz(res.sample_rate)}"),
+        ("Model", res.model_id + (f" + {res.dereverb_model_id}" if res.dereverb_model_id else "")),
+    ]
+    if res.chunks_processed is not None:
+        chunk_desc = f"{res.chunks_processed} separation"
+        if res.dereverb_chunks is not None:
+            chunk_desc += f" + {res.dereverb_chunks} dereverb"
+        rows.append(("Chunks", chunk_desc))
+    if res.input_stats is not None:
+        rows.append(("Input", _format_stats_summary(res.input_stats)))
+    if res.vocals_stats is not None:
+        rows.append(("Vocals", f"{res.vocals_path} ({_format_stats_summary(res.vocals_stats)})"))
+    else:
+        rows.append(("Vocals", str(res.vocals_path)))
+    if res.instrumental_stats is not None:
+        rows.append(
+            ("Instrumental", f"{res.instrumental_path} ({_format_stats_summary(res.instrumental_stats)})")
+        )
+    else:
+        rows.append(("Instrumental", str(res.instrumental_path)))
+    if res.vocals_wet_path is not None:
+        if res.vocals_wet_stats is not None:
+            rows.append(
+                ("Vocals (wet)", f"{res.vocals_wet_path} ({_format_stats_summary(res.vocals_wet_stats)})")
+            )
+        else:
+            rows.append(("Vocals (wet)", str(res.vocals_wet_path)))
+    if res.elapsed_sec is not None:
+        rtf = duration_sec / max(res.elapsed_sec, 1e-6)
+        rows.append(("Elapsed", f"{format_duration(res.elapsed_sec)} ({rtf:.2f}x realtime)"))
+
+    ui.section("Stem Separation")
+    ui.kv_block(rows)
+    return 0
+
+
+def _print_render_output(
+    ui: TerminalUI,
+    *,
+    out_wav: Path,
+    tele_path: Path | None,
+    elapsed_sec: float,
+) -> None:
+    if ui.quiet:
+        return
+    data, sr = sf.read(str(out_wav), dtype="float32", always_2d=True)
+    file_size = out_wav.stat().st_size if out_wav.is_file() else None
+    stats = compute_audio_stats(data.T, sr, file_size_bytes=file_size)
+    rtf = stats.duration_sec / max(elapsed_sec, 1e-6)
+
+    rows: list[tuple[str, object]] = [
+        ("Output WAV", f"{out_wav} ({_format_stats_summary(stats)})"),
+        ("Elapsed", f"{format_duration(elapsed_sec)} ({rtf:.2f}x realtime)"),
+    ]
+    if tele_path is not None and tele_path.is_file():
+        tele_bytes = tele_path.stat().st_size
+        tele_desc = f"{tele_path} ({format_bytes(tele_bytes)})"
+        with tele_path.open("rb") as fh:
+            hdr = fh.read(24)
+        if len(hdr) >= 24 and hdr[:4] == b"CHTL":
+            (frames,) = struct.unpack("<I", hdr[16:20])
+            tele_desc = f"{tele_path} ({frames} frames, CHTL v1, {format_bytes(tele_bytes)})"
+        rows.append(("Telemetry", tele_desc))
+
+    ui.section("Render Output")
+    ui.kv_block(rows)
+
+
+def _handle_render_ir(args: argparse.Namespace, ui: TerminalUI) -> int:
+    sample_rate = DEFAULT_SAMPLE_RATE
+    duration_sec = 0.0
+    try:
+        payload = json.loads(Path(args.request).read_text(encoding="utf-8"))
+        if isinstance(payload, dict):
+            sr_val = payload.get("sampleRate")
+            dur_val = payload.get("durationSec")
+            if isinstance(sr_val, int) and not isinstance(sr_val, bool) and sr_val > 0:
+                sample_rate = sr_val
+            if isinstance(dur_val, (int, float)) and not isinstance(dur_val, bool) and dur_val > 0:
+                duration_sec = float(dur_val)
+    except Exception:
+        pass
+
+    t0 = time.monotonic()
+    with ui.progress(
+        "Synthesizing vocals",
+        total=duration_sec if duration_sec > 0.0 else None,
+        format_amount=_format_sec_pair,
+        format_rate=_format_realtime_rate,
+    ) as bar:
+        def _on_prog(done_samples: int, total_samples: int) -> None:
+            done_s = done_samples / sample_rate
+            total_s = total_samples / sample_rate
+            bar.update(done_s, total_s)
+
+        render_request_file(
+            args.request,
+            args.out_wav,
+            tele_path=args.tele,
+            float_pcm=args.float_pcm,
+            on_progress=_on_prog,
+        )
+        bar.finish()
+
+    _print_render_output(
+        ui,
+        out_wav=args.out_wav,
+        tele_path=args.tele,
+        elapsed_sec=time.monotonic() - t0,
+    )
+    return 0
+
+
+def _handle_render_song(args: argparse.Namespace, ui: TerminalUI) -> int:
+    ir = load_song_ir(args.song_ir)
+    _print_song_ir_summary(ui, ir)
+
+    t0 = time.monotonic()
+    with ui.progress(
+        "Synthesizing vocals",
+        total=ir.duration_sec,
+        format_amount=_format_sec_pair,
+        format_rate=_format_realtime_rate,
+    ) as bar:
+        def _on_prog(done_samples: int, total_samples: int) -> None:
+            done_s = done_samples / ir.sample_rate
+            total_s = total_samples / ir.sample_rate
+            bar.update(done_s, total_s)
+
+        render_song_ir(
+            ir,
+            args.out_wav,
+            tele_path=args.tele,
+            float_pcm=args.float_pcm,
+            keep_request_path=args.keep_request,
+            on_progress=_on_prog,
+        )
+        bar.finish()
+
+    _print_render_output(
+        ui,
+        out_wav=args.out_wav,
+        tele_path=args.tele,
+        elapsed_sec=time.monotonic() - t0,
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    ui = TerminalUI(
+        quiet=bool(getattr(args, "quiet", False)),
+        no_color=bool(getattr(args, "no_color", False)),
+    )
 
     try:
         if args.command == "version":
             print(f"chimera-auto-cover {__version__}")
             return 0
-
+        if args.command == "probe":
+            return _handle_probe(args, ui)
         if args.command == "ingest":
-            res = ingest_media(
-                args.input_media,
-                args.work_dir,
-                sample_rate=args.sample_rate,
-                channels=args.channels,
-            )
-            print(f"ingested {res.info.duration_sec:.2f}s -> {res.audio_wav_path}")
-            return 0
-
+            return _handle_ingest(args, ui)
         if args.command == "models":
-            return _handle_models(args)
-
+            return _handle_models(args, ui)
         if args.command == "separate":
-            res = separate_audio(
-                args.input_wav,
-                args.work_dir,
-                model_id=args.model,
-                dereverb_model_id=args.dereverb,
-                models_dir=args.models_dir,
-                overlap=args.overlap,
-                num_threads=args.threads,
-            )
-            print(f"vocals -> {res.vocals_path}")
-            print(f"instrumental -> {res.instrumental_path}")
-            if res.vocals_wet_path is not None:
-                print(f"vocals_wet -> {res.vocals_wet_path}")
-            return 0
-
+            return _handle_separate(args, ui)
         if args.command == "render-ir":
-            render_request_file(
-                args.request,
-                args.out_wav,
-                tele_path=args.tele,
-                float_pcm=args.float_pcm,
-            )
-            return 0
-
+            return _handle_render_ir(args, ui)
         if args.command == "render-song":
-            ir = load_song_ir(args.song_ir)
-            render_song_ir(
-                ir,
-                args.out_wav,
-                tele_path=args.tele,
-                float_pcm=args.float_pcm,
-                keep_request_path=args.keep_request,
-            )
-            return 0
+            return _handle_render_song(args, ui)
     except (IngestError, ModelError, SeparationError, RenderError, ValueError, FileNotFoundError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {sanitize_text(exc)}", file=sys.stderr)
         return 1
 
     return 1

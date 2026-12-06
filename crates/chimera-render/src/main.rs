@@ -1,9 +1,9 @@
-use chimera_render::{RenderRequest, render, write_wav};
+use chimera_render::{RenderRequest, render_with_progress, write_wav};
 use std::path::Path;
 use std::process::ExitCode;
 
 fn usage() -> &'static str {
-    "usage: chimera-render <request.json> <out.wav> [--tele <out.tele>] [--float]"
+    "usage: chimera-render <request.json> <out.wav> [--tele <out.tele>] [--float] [--progress]"
 }
 
 fn run() -> Result<(), String> {
@@ -16,6 +16,7 @@ fn run() -> Result<(), String> {
     let wav_path = &args[1];
     let mut tele_path: Option<&str> = None;
     let mut float_pcm = false;
+    let mut report_progress = false;
 
     let mut i = 2;
     while i < args.len() {
@@ -26,6 +27,7 @@ fn run() -> Result<(), String> {
                 tele_path = Some(path.as_str());
             }
             "--float" => float_pcm = true,
+            "--progress" => report_progress = true,
             other => return Err(format!("unknown argument: {other}\n{}", usage())),
         }
         i += 1;
@@ -36,7 +38,11 @@ fn run() -> Result<(), String> {
     let req: RenderRequest =
         serde_json::from_str(&json).map_err(|e| format!("invalid request json: {e}"))?;
 
-    let out = render(&req, tele_path.is_some())?;
+    let out = render_with_progress(&req, tele_path.is_some(), |done, total| {
+        if report_progress {
+            eprintln!("progress {done} {total}");
+        }
+    })?;
     write_wav(Path::new(wav_path), &out.samples, out.sample_rate, float_pcm)
         .map_err(|e| format!("failed to write {wav_path}: {e}"))?;
 

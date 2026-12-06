@@ -8,10 +8,12 @@ import re
 import shutil
 import stat
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from chimera_cover._proc import run_streaming_subprocess
 from chimera_cover.ir import DEFAULT_SAMPLE_RATE, MAX_DURATION_SEC, MAX_SAMPLE_RATE, MIN_SAMPLE_RATE
 
 _URL_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
@@ -54,6 +56,10 @@ class MediaInfo:
     video_width: int | None = None
     video_height: int | None = None
     format_name: str | None = None
+    file_size_bytes: int | None = None
+    bit_rate: int | None = None
+    audio_bit_rate: int | None = None
+    video_fps: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -68,6 +74,10 @@ class MediaInfo:
             "video_width": self.video_width,
             "video_height": self.video_height,
             "format_name": self.format_name,
+            "file_size_bytes": self.file_size_bytes,
+            "bit_rate": self.bit_rate,
+            "audio_bit_rate": self.audio_bit_rate,
+            "video_fps": self.video_fps,
         }
 
     @classmethod
@@ -84,6 +94,10 @@ class MediaInfo:
             video_width=data.get("video_width"),
             video_height=data.get("video_height"),
             format_name=data.get("format_name"),
+            file_size_bytes=data.get("file_size_bytes"),
+            bit_rate=data.get("bit_rate"),
+            audio_bit_rate=data.get("audio_bit_rate"),
+            video_fps=data.get("video_fps"),
         )
 
 
@@ -129,6 +143,29 @@ def _parse_optional_int(value: Any) -> int | None:
     except (TypeError, ValueError):
         return None
     return parsed if parsed > 0 else None
+
+
+def _parse_optional_fps(value: Any) -> float | None:
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw or raw in ("0/0", "N/A"):
+        return None
+    try:
+        if "/" in raw:
+            num_s, den_s = raw.split("/", 1)
+            num = float(num_s)
+            den = float(den_s)
+            if den <= 0.0:
+                return None
+            fps = num / den
+        else:
+            fps = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(fps) or fps <= 0.0 or fps > 1_000.0:
+        return None
+    return fps
 
 
 def _parse_duration(fmt: dict[str, Any], streams: list[dict[str, Any]]) -> float:
@@ -212,6 +249,12 @@ def probe_media(
         None,
     )
 
+    file_size_bytes: int | None = None
+    try:
+        file_size_bytes = resolved.stat().st_size
+    except OSError:
+        file_size_bytes = None
+
     return MediaInfo(
         source_path=str(resolved),
         duration_sec=duration_sec,
@@ -224,7 +267,83 @@ def probe_media(
         video_width=_parse_optional_int(video_stream.get("width")) if video_stream else None,
         video_height=_parse_optional_int(video_stream.get("height")) if video_stream else None,
         format_name=fmt.get("format_name"),
+        file_size_bytes=file_size_bytes,
+        bit_rate=_parse_optional_int(fmt.get("bit_rate")),
+        audio_bit_rate=_parse_optional_int(audio_stream.get("bit_rate")) if audio_stream else None,
+        video_fps=(
+            (
+                _parse_optional_fps(video_stream.get("avg_frame_rate"))
+                or _parse_optional_fps(video_stream.get("r_frame_rate"))
+            )
+            if video_stream
+            else None
+        ),
     )
+
+
+def _run_ffmpeg(
+    cmd: list[str],
+    *,
+    total_duration_sec: float,
+    timeout_sec: float,
+    on_progress: Callable[[float, float], None] | None,
+    error_prefix: str,
+) -> None:
+    if on_progress is None:
+        try:
+            proc = subprocess.run(
+                cmd,
+                shell=False,
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise IngestError(f"{error_prefix} timed out after {timeout_sec}s") from exc
+
+        if proc.returncode != 0:
+            detail = proc.stderr.strip() or f"exit code {proc.returncode}"
+            raise IngestError(f"{error_prefix} failed: {detail}")
+        return
+
+    # Inject -progress pipe:1 -nostats right after -loglevel error.
+    progress_cmd = list(cmd)
+    insert_at = 5 if len(progress_cmd) >= 5 and progress_cmd[3] == "-loglevel" else 1
+    progress_cmd[insert_at:insert_at] = ["-progress", "pipe:1", "-nostats"]
+
+    on_progress(0.0, total_duration_sec)
+
+    def _on_line(line: str) -> None:
+        if "=" not in line:
+            return
+        key, val = line.split("=", 1)
+        if key == "out_time_us":
+            if val == "N/A":
+                return
+            try:
+                us = int(val)
+            except ValueError:
+                return
+            if us >= 0:
+                sec = min(total_duration_sec, max(0.0, us / 1_000_000.0))
+                on_progress(sec, total_duration_sec)
+        elif key == "progress" and val == "end":
+            on_progress(total_duration_sec, total_duration_sec)
+
+    try:
+        res = run_streaming_subprocess(
+            progress_cmd,
+            stream="stdout",
+            timeout_sec=timeout_sec,
+            on_line=_on_line,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise IngestError(f"{error_prefix} timed out after {timeout_sec}s") from exc
+
+    if res.returncode != 0:
+        detail = res.other_output.strip() or f"exit code {res.returncode}"
+        raise IngestError(f"{error_prefix} failed: {detail}")
 
 
 def ingest_media(
@@ -236,6 +355,7 @@ def ingest_media(
     output_name: str = "audio_48k.wav",
     max_duration_sec: float = MAX_DURATION_SEC,
     timeout_sec: float = 300.0,
+    on_progress: Callable[[float, float], None] | None = None,
 ) -> IngestResult:
     """Extract normalized PCM float32 WAV audio and media_info.json into work_dir."""
     if not (MIN_SAMPLE_RATE <= sample_rate <= MAX_SAMPLE_RATE):
@@ -261,11 +381,11 @@ def ingest_media(
         "-hide_banner",
         "-loglevel",
         "error",
-        "-protocol_whitelist",
-        "file",
         "-y",
         "-threads",
         "2",
+        "-protocol_whitelist",
+        "file",
         "-i",
         info.source_path,
         "-map",
@@ -282,21 +402,13 @@ def ingest_media(
         str(out_wav),
     ]
 
-    try:
-        proc = subprocess.run(
-            cmd,
-            shell=False,
-            capture_output=True,
-            text=True,
-            timeout=timeout_sec,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise IngestError(f"ffmpeg ingest timed out after {timeout_sec}s") from exc
-
-    if proc.returncode != 0:
-        detail = proc.stderr.strip() or f"exit code {proc.returncode}"
-        raise IngestError(f"ffmpeg ingest failed: {detail}")
+    _run_ffmpeg(
+        cmd,
+        total_duration_sec=info.duration_sec,
+        timeout_sec=timeout_sec,
+        on_progress=on_progress,
+        error_prefix="ffmpeg ingest",
+    )
 
     media_info_path.write_text(
         json.dumps(info.to_dict(), indent=2, ensure_ascii=False) + "\n",
@@ -312,6 +424,7 @@ def remux_audio_into_video(
     *,
     audio_bitrate: str = "192k",
     timeout_sec: float = 300.0,
+    on_progress: Callable[[float, float], None] | None = None,
 ) -> Path:
     """Remux a replacement audio track onto source_video without re-encoding video."""
     if not _BITRATE_RE.match(audio_bitrate):
@@ -332,13 +445,15 @@ def remux_audio_into_video(
         "-hide_banner",
         "-loglevel",
         "error",
-        "-protocol_whitelist",
-        "file",
         "-y",
         "-threads",
         "2",
+        "-protocol_whitelist",
+        "file",
         "-i",
         video_info.source_path,
+        "-protocol_whitelist",
+        "file",
         "-i",
         str(audio_path),
         "-map",
@@ -357,19 +472,11 @@ def remux_audio_into_video(
         str(out_path),
     ]
 
-    try:
-        proc = subprocess.run(
-            cmd,
-            shell=False,
-            capture_output=True,
-            text=True,
-            timeout=timeout_sec,
-            check=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise IngestError(f"ffmpeg remux timed out after {timeout_sec}s") from exc
-
-    if proc.returncode != 0:
-        detail = proc.stderr.strip() or f"exit code {proc.returncode}"
-        raise IngestError(f"ffmpeg remux failed: {detail}")
+    _run_ffmpeg(
+        cmd,
+        total_duration_sec=video_info.duration_sec,
+        timeout_sec=timeout_sec,
+        on_progress=on_progress,
+        error_prefix="ffmpeg remux",
+    )
     return out_path

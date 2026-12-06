@@ -11,6 +11,7 @@ import stat
 import tempfile
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -222,7 +223,11 @@ def _build_https_opener(allowed_hosts: frozenset[str]) -> urllib.request.OpenerD
     return opener
 
 
-def sha256_file(path: str | Path) -> str:
+def sha256_file(
+    path: str | Path,
+    *,
+    on_progress: Callable[[int, int], None] | None = None,
+) -> str:
     """Compute the lowercase SHA-256 hex digest of a regular file."""
     target = Path(path)
     try:
@@ -232,10 +237,18 @@ def sha256_file(path: str | Path) -> str:
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
         raise ModelError(f"model path must be a regular non-symlink file: {target}")
 
+    total_bytes = st.st_size
+    read_bytes = 0
+    if on_progress is not None:
+        on_progress(0, total_bytes)
+
     digest = hashlib.sha256()
     with target.open("rb") as fh:
         while chunk := fh.read(DOWNLOAD_CHUNK_BYTES):
             digest.update(chunk)
+            read_bytes += len(chunk)
+            if on_progress is not None:
+                on_progress(read_bytes, total_bytes)
     return digest.hexdigest()
 
 
@@ -284,6 +297,7 @@ def verify_model(
     model_id: str,
     *,
     models_dir: str | Path | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> Path:
     """Verify a locally cached model's file type, byte size, and SHA-256 digest."""
     spec = get_model_spec(model_id)
@@ -309,7 +323,7 @@ def verify_model(
             f"model {model_id!r} size mismatch at {dest}: expected {spec.size_bytes} bytes, got {st.st_size}"
         )
 
-    digest = sha256_file(dest)
+    digest = sha256_file(dest, on_progress=on_progress)
     if not hmac.compare_digest(digest, spec.sha256):
         raise ModelError(
             f"model {model_id!r} SHA-256 mismatch at {dest}: expected {spec.sha256}, got {digest}"
@@ -325,6 +339,8 @@ def download_model(
     timeout_sec: float = 30.0,
     allowed_hosts: frozenset[str] = ALLOWED_DOWNLOAD_HOSTS,
     _opener: urllib.request.OpenerDirector | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
+    on_status: Callable[[str], None] | None = None,
 ) -> Path:
     """Download a pinned model over HTTPS, verify exact byte size & SHA-256, and install atomically."""
     if isinstance(timeout_sec, bool) or not math.isfinite(timeout_sec) or timeout_sec <= 0.0:
@@ -340,13 +356,17 @@ def download_model(
         raise ModelError(f"refusing symlink at destination model path: {dest}")
     if dest.exists():
         if not force:
+            if on_status is not None:
+                on_status("verifying_cached")
             try:
-                return verify_model(model_id, models_dir=cache_dir)
+                return verify_model(model_id, models_dir=cache_dir, on_progress=on_progress)
             except ModelError as exc:
                 raise ModelError(
                     f"existing model file at {dest} failed verification ({exc}); re-run with --force to replace"
                 ) from exc
 
+    if on_status is not None:
+        on_status("downloading")
     url = validate_download_url(spec.url, allowed_hosts)
     opener = _opener if _opener is not None else _build_https_opener(allowed_hosts)
     request = urllib.request.Request(url, headers={"User-Agent": "chimera-auto-cover/0.1"})
@@ -365,6 +385,8 @@ def download_model(
             total_bytes = 0
 
             with opener.open(request, timeout=timeout_sec) as resp:
+                if on_progress is not None:
+                    on_progress(0, spec.size_bytes)
                 while chunk := resp.read(DOWNLOAD_CHUNK_BYTES):
                     total_bytes += len(chunk)
                     if total_bytes > spec.size_bytes:
@@ -373,6 +395,8 @@ def download_model(
                         )
                     digest.update(chunk)
                     tmp_fh.write(chunk)
+                    if on_progress is not None:
+                        on_progress(total_bytes, spec.size_bytes)
 
         if total_bytes != spec.size_bytes:
             raise ModelError(

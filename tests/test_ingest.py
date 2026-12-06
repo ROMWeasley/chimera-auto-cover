@@ -66,12 +66,15 @@ def test_probe_and_ingest_wav(tmp_path: Path) -> None:
     wav_in = _make_sine_wav(tmp_path / "input.wav", sr=44_100, channels=1, duration_sec=1.0)
     work_dir = tmp_path / "work"
 
-    res = ingest_media(wav_in, work_dir)
+    updates: list[tuple[float, float]] = []
+    res = ingest_media(wav_in, work_dir, on_progress=lambda d, t: updates.append((d, t)))
     assert res.info.has_audio is True
     assert res.info.has_video is False
     assert res.info.duration_sec == pytest.approx(1.0, abs=0.05)
+    assert res.info.file_size_bytes == wav_in.stat().st_size
     assert res.audio_wav_path.is_file()
     assert res.media_info_path.is_file()
+    assert updates and updates[-1][0] == pytest.approx(updates[-1][1])
 
     info = sf.info(res.audio_wav_path)
     assert info.samplerate == 48_000
@@ -89,6 +92,8 @@ def test_ingest_and_remux_mp4(tmp_path: Path) -> None:
     assert res.info.has_video is True
     assert res.info.video_width == 64
     assert res.info.video_height == 64
+    assert res.info.video_fps == pytest.approx(25.0)
+    assert res.info.file_size_bytes == mp4_in.stat().st_size
 
     new_audio = _make_sine_wav(tmp_path / "cover.wav", sr=48_000, channels=2, duration_sec=1.0)
     remuxed = remux_audio_into_video(mp4_in, new_audio, tmp_path / "out.mp4")

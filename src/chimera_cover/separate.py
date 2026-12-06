@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import gc
 import math
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,6 +28,67 @@ class SeparationError(RuntimeError):
     """Raised when input validation, ONNX session setup, or stem separation fails."""
 
 
+@dataclass(frozen=True, slots=True)
+class AudioStats:
+    """Acoustic summary metrics for a PCM audio buffer."""
+
+    duration_sec: float
+    sample_rate: int
+    channels: int
+    peak_dbfs: float
+    rms_dbfs: float
+    active_ratio: float
+    file_size_bytes: int | None = None
+
+
+def compute_audio_stats(
+    audio: np.ndarray,
+    sample_rate: int,
+    *,
+    file_size_bytes: int | None = None,
+) -> AudioStats:
+    """Compute peak/RMS dBFS and active frame ratio for (C, N) audio."""
+    if audio.ndim != 2 or audio.shape[0] not in (1, 2) or audio.shape[1] == 0:
+        raise SeparationError(f"expected non-empty (1|2, N) audio array, got shape {audio.shape}")
+    if sample_rate <= 0:
+        raise ValueError(f"sample_rate must be > 0, got {sample_rate}")
+
+    channels, n_samples = audio.shape
+    duration_sec = n_samples / sample_rate
+    peak = float(np.max(np.abs(audio)))
+    peak_dbfs = 20.0 * math.log10(peak) if peak > 1e-12 else float("-inf")
+    rms = float(np.sqrt(np.mean(audio.astype(np.float64) ** 2)))
+    rms_dbfs = 20.0 * math.log10(rms) if rms > 1e-12 else float("-inf")
+
+    mono_sq = np.mean(audio.astype(np.float64) ** 2, axis=0)
+    hop = max(1, sample_rate // 10)
+    n_frames = max(1, n_samples // hop)
+    usable = n_frames * hop
+    if usable >= hop:
+        frame_rms = np.sqrt(np.mean(mono_sq[:usable].reshape(n_frames, hop), axis=1))
+        if n_samples > usable:
+            tail_rms = float(np.sqrt(np.mean(mono_sq[usable:])))
+            active_count = int(np.sum(frame_rms > 0.01)) + (1 if tail_rms > 0.01 else 0)
+            total_frames = n_frames + 1
+        else:
+            active_count = int(np.sum(frame_rms > 0.01))
+            total_frames = n_frames
+    else:
+        active_count = 1 if float(np.sqrt(np.mean(mono_sq))) > 0.01 else 0
+        total_frames = 1
+
+    active_ratio = active_count / total_frames
+    return AudioStats(
+        duration_sec=duration_sec,
+        sample_rate=sample_rate,
+        channels=channels,
+        peak_dbfs=peak_dbfs,
+        rms_dbfs=rms_dbfs,
+        active_ratio=active_ratio,
+        file_size_bytes=file_size_bytes,
+    )
+
+
 @dataclass(slots=True)
 class SeparationResult:
     """Output paths and metadata produced by Stage 1 stem separation."""
@@ -37,6 +100,13 @@ class SeparationResult:
     num_samples: int
     dereverb_model_id: str | None = None
     vocals_wet_path: Path | None = None
+    elapsed_sec: float | None = None
+    chunks_processed: int | None = None
+    dereverb_chunks: int | None = None
+    input_stats: AudioStats | None = None
+    vocals_stats: AudioStats | None = None
+    instrumental_stats: AudioStats | None = None
+    vocals_wet_stats: AudioStats | None = None
 
 
 def mdx_stft(
@@ -212,6 +282,7 @@ def run_mdx_onnx(
     *,
     overlap: float = 0.25,
     num_threads: int = 2,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> np.ndarray:
     """Run windowed overlap-add MDX-Net ONNX inference on (2, N) audio at params.sample_rate."""
     if stereo.ndim != 2 or stereo.shape[0] != 2 or stereo.shape[1] == 0:
@@ -223,6 +294,8 @@ def run_mdx_onnx(
 
     peak = float(np.max(np.abs(stereo)))
     if peak <= 1e-8:
+        if on_progress is not None:
+            on_progress(1, 1)
         return np.zeros_like(stereo, dtype=np.float32)
 
     mix = (stereo / peak).astype(np.float32, copy=False)
@@ -258,7 +331,10 @@ def run_mdx_onnx(
     session = _create_ort_session(model_path, num_threads=num_threads)
     try:
         in_name, out_name = _validate_mdx_session_io(session, params)
-        for start in starts:
+        total_chunks = len(starts)
+        if on_progress is not None:
+            on_progress(0, total_chunks)
+        for idx, start in enumerate(starts):
             chunk = padded[:, start : start + chunk_size]
             spec_in = mdx_stft(
                 chunk,
@@ -287,6 +363,8 @@ def run_mdx_onnx(
             else:
                 result[:, start + trim : start + chunk_size - trim] += pred[:, trim : chunk_size - trim]
                 divider[start + trim : start + chunk_size - trim] += 1.0
+            if on_progress is not None:
+                on_progress(idx + 1, total_chunks)
     finally:
         del session
 
@@ -318,10 +396,17 @@ def separate_audio(
     overlap: float = 0.25,
     num_threads: int = 2,
     max_duration_sec: float = MAX_DURATION_SEC,
+    on_stage: Callable[[str, str], None] | None = None,
+    on_progress: Callable[[str, int, int], None] | None = None,
 ) -> SeparationResult:
     """Separate a local WAV file into vocals.wav and instrumental.wav strictly offline."""
+    t0 = time.monotonic()
     if isinstance(max_duration_sec, bool) or not math.isfinite(max_duration_sec) or max_duration_sec <= 0.0:
         raise ValueError(f"max_duration_sec must be positive and finite, got {max_duration_sec!r}")
+
+    def _emit_stage(stage: str, message: str) -> None:
+        if on_stage is not None:
+            on_stage(stage, message)
 
     try:
         resolved = _validate_input_file(audio_path)
@@ -349,6 +434,7 @@ def separate_audio(
             f"expected mono or stereo WAV, got {info.channels} channels; run chimera-cover ingest first"
         )
 
+    _emit_stage("load", "Loading audio and verifying ONNX model(s)")
     spec = get_model_spec(model_id)
     if spec.stage != "separate":
         raise SeparationError(f"model {model_id!r} has stage {spec.stage!r}, expected 'separate'")
@@ -370,16 +456,37 @@ def separate_audio(
     if not np.all(np.isfinite(orig_stereo)):
         raise SeparationError("input audio contains non-finite (NaN/Inf) samples")
     orig_n = orig_stereo.shape[1]
+    input_file_size: int | None = None
+    try:
+        input_file_size = resolved.stat().st_size
+    except OSError:
+        input_file_size = None
+    input_stats = compute_audio_stats(orig_stereo, orig_sr, file_size_bytes=input_file_size)
 
+    if orig_sr != spec.mdx.sample_rate:
+        _emit_stage("resample_in", f"Resampling {orig_sr} Hz -> {spec.mdx.sample_rate} Hz")
     model_in = resample_stereo(orig_stereo, orig_sr, spec.mdx.sample_rate)
+
+    chunks_processed: int | None = None
+
+    def _sep_progress(done: int, total: int) -> None:
+        nonlocal chunks_processed
+        chunks_processed = total
+        if on_progress is not None:
+            on_progress("separate", done, total)
+
+    _emit_stage("separate", f"Running {model_id} on CPU ({num_threads} threads)")
     primary_model_sr = run_mdx_onnx(
         model_in,
         model_path,
         spec.mdx,
         overlap=overlap,
         num_threads=num_threads,
+        on_progress=_sep_progress,
     )
     del model_in
+    if spec.mdx.sample_rate != orig_sr:
+        _emit_stage("resample_out", f"Resampling {spec.mdx.sample_rate} Hz -> {orig_sr} Hz")
     primary_orig = resample_stereo(
         primary_model_sr,
         spec.mdx.sample_rate,
@@ -402,18 +509,32 @@ def separate_audio(
     vocals_path = work_path / "vocals.wav"
     instrumental_path = work_path / "instrumental.wav"
     vocals_wet_path: Path | None = None
+    vocals_wet_stats: AudioStats | None = None
+    dereverb_chunks: int | None = None
 
     if dereverb_spec is not None and dereverb_path is not None:
         vocals_wet_path = work_path / "vocals_wet.wav"
         sf.write(str(vocals_wet_path), vocals.T, orig_sr, subtype="FLOAT")
+        vocals_wet_stats = compute_audio_stats(
+            vocals, orig_sr, file_size_bytes=vocals_wet_path.stat().st_size
+        )
 
         wet_in = resample_stereo(vocals, orig_sr, dereverb_spec.mdx.sample_rate)
+
+        def _derev_progress(done: int, total: int) -> None:
+            nonlocal dereverb_chunks
+            dereverb_chunks = total
+            if on_progress is not None:
+                on_progress("dereverb", done, total)
+
+        _emit_stage("dereverb", f"Running {dereverb_model_id} on CPU ({num_threads} threads)")
         pred_model_sr = run_mdx_onnx(
             wet_in,
             dereverb_path,
             dereverb_spec.mdx,
             overlap=overlap,
             num_threads=num_threads,
+            on_progress=_derev_progress,
         )
         del wet_in
         pred_orig = resample_stereo(
@@ -431,8 +552,13 @@ def separate_audio(
         del pred_orig
         gc.collect()
 
+    _emit_stage("write", "Writing 32-bit float WAV stems")
     sf.write(str(vocals_path), vocals.T, orig_sr, subtype="FLOAT")
     sf.write(str(instrumental_path), instrumental.T, orig_sr, subtype="FLOAT")
+    vocals_stats = compute_audio_stats(vocals, orig_sr, file_size_bytes=vocals_path.stat().st_size)
+    instrumental_stats = compute_audio_stats(
+        instrumental, orig_sr, file_size_bytes=instrumental_path.stat().st_size
+    )
 
     return SeparationResult(
         vocals_path=vocals_path,
@@ -442,4 +568,11 @@ def separate_audio(
         num_samples=orig_n,
         dereverb_model_id=dereverb_model_id,
         vocals_wet_path=vocals_wet_path,
+        elapsed_sec=time.monotonic() - t0,
+        chunks_processed=chunks_processed,
+        dereverb_chunks=dereverb_chunks,
+        input_stats=input_stats,
+        vocals_stats=vocals_stats,
+        instrumental_stats=instrumental_stats,
+        vocals_wet_stats=vocals_wet_stats,
     )

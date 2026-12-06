@@ -14,6 +14,7 @@ from chimera_cover.cli import main as cli_main
 from chimera_cover.models import MODEL_REGISTRY, MdxNetParams, ModelSpec
 from chimera_cover.separate import (
     SeparationError,
+    compute_audio_stats,
     mdx_istft,
     mdx_stft,
     resample_stereo,
@@ -271,16 +272,29 @@ def test_separate_audio_end_to_end_and_dereverb(
     sf.write(in_stereo, stereo.T, sr, subtype="FLOAT")
 
     work_a = tmp_path / "work_stereo"
+    stages: list[str] = []
+    sep_progress: list[tuple[str, int, int]] = []
     res = separate_audio(
         in_stereo,
         work_a,
         model_id="synth-vocal",
         models_dir=cache_dir,
         num_threads=1,
+        on_stage=lambda s, _: stages.append(s),
+        on_progress=lambda s, d, t: sep_progress.append((s, d, t)),
     )
     assert res.vocals_wet_path is None
     assert res.sample_rate == sr
     assert res.num_samples == n_samples
+    assert "separate" in stages and "write" in stages
+    assert sep_progress[0][1] == 0 and sep_progress[-1][1] == sep_progress[-1][2]
+    assert res.chunks_processed == sep_progress[-1][2]
+    assert res.input_stats is not None and res.vocals_stats is not None and res.instrumental_stats is not None
+    assert res.vocals_stats.active_ratio > 0.9
+
+    silent_stats = compute_audio_stats(np.zeros((2, 4_800), dtype=np.float32), 48_000)
+    assert silent_stats.peak_dbfs == float("-inf")
+    assert silent_stats.active_ratio == 0.0
 
     voc, sr_v = sf.read(res.vocals_path, dtype="float32", always_2d=True)
     inst, sr_i = sf.read(res.instrumental_path, dtype="float32", always_2d=True)

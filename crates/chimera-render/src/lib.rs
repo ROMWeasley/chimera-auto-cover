@@ -231,6 +231,18 @@ fn apply_frame(voice: &mut HumanVoice, frames: &FrameTracks, idx: usize, cfg: &V
 
 /// Render dry vocals (and optional `CHTL` v1 telemetry) aligned to `t = 0.0`.
 pub fn render(req: &RenderRequest, record_tele: bool) -> Result<RenderOutput, String> {
+    render_with_progress(req, record_tele, |_, _| {})
+}
+
+/// Render dry vocals while invoking `on_progress(samples_done, total_samples)`.
+pub fn render_with_progress<F>(
+    req: &RenderRequest,
+    record_tele: bool,
+    mut on_progress: F,
+) -> Result<RenderOutput, String>
+where
+    F: FnMut(usize, usize),
+{
     if !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&req.sample_rate) {
         return Err(format!(
             "sample_rate must be within {}..={}, got {}",
@@ -325,6 +337,9 @@ pub fn render(req: &RenderRequest, record_tele: bool) -> Result<RenderOutput, St
     let mut frame_idx = 0usize;
     let mut next_frame = if req.frames.is_some() { 0 } else { usize::MAX };
     let mut next_tele = if tele.is_some() { TELE_HOP } else { usize::MAX };
+    let progress_step = (total_samples / 100).max(1);
+    let mut next_progress = progress_step;
+    on_progress(0, total_samples);
 
     while pos < total_samples {
         if pos == next_frame
@@ -338,6 +353,11 @@ pub fn render(req: &RenderRequest, record_tele: bool) -> Result<RenderOutput, St
         let end = next_frame.min(next_tele).min(total_samples);
         voice.render(&mut samples[pos..end]);
         pos = end;
+
+        if pos >= next_progress || pos == total_samples {
+            on_progress(pos, total_samples);
+            next_progress = pos.saturating_add(progress_step);
+        }
 
         if pos == next_tele
             && let Some(writer) = &mut tele
@@ -550,5 +570,37 @@ mod tests {
         assert_eq!(&f32_wav[0..4], b"RIFF");
         assert_eq!(&f32_wav[8..12], b"WAVE");
         assert_eq!(f32_wav.len(), 44 + samples.len() * 4);
+    }
+
+    #[test]
+    fn reports_monotonic_progress() {
+        let req = RenderRequest {
+            sample_rate: 48_000,
+            duration_sec: 0.25,
+            voice: VoiceConfig::default(),
+            phrases: vec![Phrase {
+                t0_sec: 0.05,
+                vibrato_cents: 0.0,
+                notes: vec![SungNote {
+                    midi: 60.0,
+                    beats: 0.15,
+                    syl: syl("la", &["l"], "ɑ", &[], true, true),
+                }],
+            }],
+            frames: None,
+        };
+        let mut updates = Vec::new();
+        let out = render_with_progress(&req, false, |done, total| {
+            updates.push((done, total));
+        })
+        .expect("render_with_progress failed");
+
+        assert!(!updates.is_empty());
+        assert_eq!(updates.first().copied(), Some((0, out.samples.len())));
+        assert_eq!(
+            updates.last().copied(),
+            Some((out.samples.len(), out.samples.len()))
+        );
+        assert!(updates.windows(2).all(|w| w[0].0 <= w[1].0 && w[0].1 == w[1].1));
     }
 }
