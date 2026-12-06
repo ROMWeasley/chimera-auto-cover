@@ -12,6 +12,8 @@ license = "MIT"
 license-files = ["LICENSE"]
 dependencies = [
   "numpy>=2.0",
+  "onnxruntime>=1.22",
+  "scipy>=1.14",
   "soundfile>=0.12",
 ]
 
