@@ -49,3 +49,19 @@ Repository: https://github.com/lars76/swift-f0
 License: MIT (`Copyright (c) 2025-2026 Lars Nieradzik`)
 
 Stage 2 uses `swift-f0` (code and bundled `model.onnx` weights under MIT) for continuous fundamental frequency (`F0`) tracking and dynamic-programming note segmentation.
+
+---
+
+## PyTorch, Transformers & SafeTensors
+
+- **PyTorch (`torch`):** BSD-3-Clause (`https://pytorch.org`, CPU-only wheel distribution).
+- **Hugging Face `transformers` & `safetensors`:** Apache-2.0 (`https://github.com/huggingface/transformers`, `https://github.com/huggingface/safetensors`).
+
+---
+
+## Wav2Vec2 CTC Forced Alignment Models
+
+Stage 3a supports user-downloaded SafeTensors bundles (no weights bundled in this repository, SHA-256 verified on download):
+
+- **English (`wav2vec2-en`):** [`facebook/wav2vec2-base-960h`](https://huggingface.co/facebook/wav2vec2-base-960h) — Apache-2.0 (Meta AI; trained on LibriSpeech CC-BY-4.0).
+- **German (`wav2vec2-de`):** [`oliverguhr/wav2vec2-base-german-cv9`](https://huggingface.co/oliverguhr/wav2vec2-base-german-cv9) — MIT (Oliver Guhr; fine-tuned from Apache-2.0 `wav2vec2-base` on Mozilla Common Voice 9.0 CC0-1.0).

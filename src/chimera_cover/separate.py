@@ -436,7 +436,7 @@ def separate_audio(
 
     _emit_stage("load", "Loading audio and verifying ONNX model(s)")
     spec = get_model_spec(model_id)
-    if spec.stage != "separate":
+    if spec.stage != "separate" or spec.mdx is None:
         raise SeparationError(f"model {model_id!r} has stage {spec.stage!r}, expected 'separate'")
     model_path = verify_model(model_id, models_dir=models_dir)
 
@@ -444,7 +444,7 @@ def separate_audio(
     dereverb_path: Path | None = None
     if dereverb_model_id is not None:
         dereverb_spec = get_model_spec(dereverb_model_id)
-        if dereverb_spec.stage != "dereverb":
+        if dereverb_spec.stage != "dereverb" or dereverb_spec.mdx is None:
             raise SeparationError(
                 f"model {dereverb_model_id!r} has stage {dereverb_spec.stage!r}, expected 'dereverb'"
             )

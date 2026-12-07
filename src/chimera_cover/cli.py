@@ -13,6 +13,7 @@ from pathlib import Path
 import soundfile as sf
 
 from chimera_cover import __version__
+from chimera_cover.align import AlignmentError, align_lyrics, load_lyrics_file
 from chimera_cover.analyze import (
     DEFAULT_CONFIDENCE_THRESHOLD,
     DEFAULT_FMAX_HZ,
@@ -26,6 +27,7 @@ from chimera_cover.analyze import (
 from chimera_cover.ingest import IngestError, MediaInfo, ingest_media, probe_media
 from chimera_cover.ir import DEFAULT_SAMPLE_RATE, SongIR, load_song_ir, save_song_ir
 from chimera_cover.models import (
+    DEFAULT_ALIGN_MODELS,
     DEFAULT_VOCAL_MODEL,
     ModelError,
     default_models_dir,
@@ -136,6 +138,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional output path for a vowel-vocalise SongIR v1 preview JSON",
     )
     analyze_p.add_argument("--vowel", default="ɑ", help="IPA vowel for --vocalise-ir preview")
+
+    align_p = sub.add_parser(
+        "align", parents=[common], help="Force-align EN/DE lyrics onto vocal WAV offline"
+    )
+    align_p.add_argument("input_wav", type=Path, help="Input vocal WAV file (mono or stereo)")
+    align_p.add_argument("lyrics_file", type=Path, help="Path to UTF-8 lyrics text file")
+    align_p.add_argument("work_dir", type=Path, help="Output directory for alignment.json")
+    align_p.add_argument("--lang", default="en", choices=("en", "de"), help="Lyrics language (en or de)")
+    align_p.add_argument("--model", default=None, help="Optional registered align model ID (defaults by --lang)")
+    align_p.add_argument("--models-dir", type=Path, default=None, help="Override local model cache directory")
+    align_p.add_argument("--threads", type=int, default=2, help="PyTorch CPU intra-op threads (1-4)")
 
     render_ir_p = sub.add_parser(
         "render-ir", parents=[common], help="Render a RenderRequest JSON via chimera-render"
@@ -343,10 +356,11 @@ def _handle_models(args: argparse.Namespace, ui: TerminalUI) -> int:
             ui.kv("Cache dir", str(cache_dir), label_width=13)
         for spec in list_models():
             status, path = model_local_status(spec.model_id, models_dir=args.models_dir)
+            total_bytes = spec.total_size_bytes
             if ui.quiet:
                 print(
                     sanitize_text(
-                        f"{spec.model_id}\t{spec.stage}\t{format_bytes(spec.size_bytes)}\t{status}\t{path}"
+                        f"{spec.model_id}\t{spec.stage}\t{format_bytes(total_bytes)}\t{status}\t{path}"
                     )
                 )
                 continue
@@ -354,31 +368,54 @@ def _handle_models(args: argparse.Namespace, ui: TerminalUI) -> int:
             print(
                 sanitize_text(f"{spec.model_id} ")
                 + ui.badge(status)
-                + sanitize_text(f"  ({spec.stage}, {format_bytes(spec.size_bytes)})")
+                + sanitize_text(f"  ({spec.stage}, {format_bytes(total_bytes)})")
             )
-            ui.kv_block(
-                [
-                    ("File", spec.filename),
+            detail_rows: list[tuple[str, object]] = []
+            if spec.mdx is not None:
+                detail_rows.append(("File", spec.filename))
+                detail_rows.append(
                     (
                         "MDX params",
                         f"{format_hz(spec.mdx.sample_rate)}, n_fft={spec.mdx.n_fft}, "
                         f"hop={spec.mdx.hop_length}, dim_f={spec.mdx.dim_f}, dim_t={spec.mdx.dim_t}",
-                    ),
+                    )
+                )
+            elif spec.ctc is not None:
+                detail_rows.append(("Bundle dir", spec.filename))
+                detail_rows.append(
+                    (
+                        "CTC aligner",
+                        f"lang={spec.ctc.language}, {format_hz(spec.ctc.sample_rate)}, "
+                        f"{len(spec.files)} files (SafeTensors)",
+                    )
+                )
+                if spec.ctc.repo_id:
+                    rev_short = spec.ctc.revision[:12] if spec.ctc.revision else "pinned"
+                    detail_rows.append(("Repo", f"{spec.ctc.repo_id} @ {rev_short}"))
+            else:
+                detail_rows.append(("Artifact", spec.filename))
+            detail_rows.extend(
+                [
                     ("Path", str(path)),
                     ("Attribution", spec.attribution),
                     ("Caveat", spec.usage_caveat),
                 ]
             )
+            ui.kv_block(detail_rows)
         return 0
 
     if args.models_command == "download":
         spec = get_model_spec(args.model_id)
+        total_bytes = spec.total_size_bytes
         if not ui.quiet:
             ui.section("Model Download")
             ui.kv_block(
                 [
                     ("Model ID", spec.model_id),
-                    ("File", f"{spec.filename} ({format_bytes(spec.size_bytes)})"),
+                    (
+                        "Bundle" if spec.is_bundle else "File",
+                        f"{spec.filename} ({format_bytes(total_bytes)})",
+                    ),
                     ("Stage", spec.stage),
                     ("Attribution", spec.attribution),
                     ("License", spec.license_note),
@@ -400,7 +437,7 @@ def _handle_models(args: argparse.Namespace, ui: TerminalUI) -> int:
             )
             active_bar = ui.progress(
                 label,
-                total=float(spec.size_bytes),
+                total=float(total_bytes),
                 format_amount=_format_bytes_pair,
                 format_rate=_format_bytes_rate,
             )
@@ -431,7 +468,7 @@ def _handle_models(args: argparse.Namespace, ui: TerminalUI) -> int:
             return 0
         ui.kv_block(
             [
-                ("SHA-256", f"{spec.sha256[:16]}... (verified)"),
+                ("SHA-256", f"{spec.manifest_sha256[:16]}... (verified)"),
                 ("Saved to", str(dest)),
                 ("Elapsed", format_duration(elapsed)),
             ]
@@ -443,7 +480,7 @@ def _handle_models(args: argparse.Namespace, ui: TerminalUI) -> int:
             spec = get_model_spec(model_id)
             with ui.progress(
                 f"Verifying {model_id}",
-                total=float(spec.size_bytes),
+                total=float(spec.total_size_bytes),
                 format_amount=_format_bytes_pair,
                 format_rate=_format_bytes_rate,
             ) as bar:
@@ -458,7 +495,11 @@ def _handle_models(args: argparse.Namespace, ui: TerminalUI) -> int:
         if args.model_id is not None:
             dest = _verify_with_bar(args.model_id)
             spec = get_model_spec(args.model_id)
-            print(sanitize_text(f"verified {args.model_id} (sha256:{spec.sha256[:12]}...): {dest}"))
+            print(
+                sanitize_text(
+                    f"verified {args.model_id} (sha256:{spec.manifest_sha256[:12]}...): {dest}"
+                )
+            )
             return 0
 
         verified_any = False
@@ -466,7 +507,11 @@ def _handle_models(args: argparse.Namespace, ui: TerminalUI) -> int:
             status, _ = model_local_status(spec.model_id, models_dir=args.models_dir)
             if status != "missing":
                 dest = _verify_with_bar(spec.model_id)
-                print(sanitize_text(f"verified {spec.model_id} (sha256:{spec.sha256[:12]}...): {dest}"))
+                print(
+                    sanitize_text(
+                        f"verified {spec.model_id} (sha256:{spec.manifest_sha256[:12]}...): {dest}"
+                    )
+                )
                 verified_any = True
         if not verified_any:
             cache_dir = default_models_dir(args.models_dir)
@@ -688,6 +733,84 @@ def _handle_analyze(args: argparse.Namespace, ui: TerminalUI) -> int:
     return 0
 
 
+def _handle_align(args: argparse.Namespace, ui: TerminalUI) -> int:
+    lyrics_text = load_lyrics_file(args.lyrics_file)
+    model_label = args.model or DEFAULT_ALIGN_MODELS[args.lang]
+    active_bar: ProgressBar | None = None
+
+    def _close_bar() -> None:
+        nonlocal active_bar
+        if active_bar is not None:
+            active_bar.finish()
+            active_bar = None
+
+    def _on_stage(stage: str, message: str) -> None:
+        nonlocal active_bar
+        _close_bar()
+        if stage == "score":
+            active_bar = ui.progress(
+                f"Scoring CTC emissions ({model_label})",
+                unit="chunks",
+                format_rate=lambda done, elapsed: f"{elapsed / done:.2f}s/chunk" if done > 0 else "",
+            )
+            active_bar.__enter__()
+        else:
+            ui.step(message)
+
+    def _on_progress(stage: str, done: int, total: int) -> None:
+        if stage == "score" and active_bar is not None:
+            active_bar.update(float(done), float(total))
+            if total > 0 and done >= total:
+                _close_bar()
+
+    try:
+        alignment, out_json = align_lyrics(
+            args.input_wav,
+            lyrics_text,
+            args.work_dir,
+            language=args.lang,
+            model_id=args.model,
+            models_dir=args.models_dir,
+            num_threads=args.threads,
+            on_stage=_on_stage,
+            on_progress=_on_progress,
+        )
+        _close_bar()
+    except BaseException:
+        if active_bar is not None:
+            active_bar.__exit__(*sys.exc_info())
+        raise
+
+    if ui.quiet:
+        if out_json is not None:
+            print(f"alignment -> {sanitize_text(out_json)} ({len(alignment.words)} words)")
+        return 0
+
+    n_lines = len({w.line_index for w in alignment.words})
+    rows: list[tuple[str, object]] = [
+        ("Language", alignment.language),
+        ("Model", alignment.model_id),
+        (
+            "Duration",
+            f"{format_duration(alignment.duration_sec)} ({alignment.frame_duration_sec * 1000.0:.1f} ms/frame)",
+        ),
+        ("Words", f"{len(alignment.words)} words across {n_lines} lines"),
+        ("Mean conf", f"{alignment.mean_confidence * 100.0:.1f}%"),
+    ]
+    if alignment.words:
+        rows.append(("Span", f"{alignment.words[0].start_sec:.2f}s - {alignment.words[-1].end_sec:.2f}s"))
+    if out_json is not None:
+        json_size = out_json.stat().st_size if out_json.is_file() else 0
+        rows.append(("Alignment", f"{out_json} ({format_bytes(json_size)})"))
+    if alignment.elapsed_sec is not None:
+        rtf = alignment.duration_sec / max(alignment.elapsed_sec, 1e-6)
+        rows.append(("Elapsed", f"{format_duration(alignment.elapsed_sec)} ({rtf:.1f}x realtime)"))
+
+    ui.section("Lyrics Alignment")
+    ui.kv_block(rows)
+    return 0
+
+
 def _print_render_output(
     ui: TerminalUI,
     *,
@@ -822,6 +945,8 @@ def main(argv: list[str] | None = None) -> int:
             return _handle_separate(args, ui)
         if args.command == "analyze":
             return _handle_analyze(args, ui)
+        if args.command == "align":
+            return _handle_align(args, ui)
         if args.command == "render-ir":
             return _handle_render_ir(args, ui)
         if args.command == "render-song":
@@ -831,6 +956,7 @@ def main(argv: list[str] | None = None) -> int:
         ModelError,
         SeparationError,
         AnalysisError,
+        AlignmentError,
         RenderError,
         ValueError,
         FileNotFoundError,

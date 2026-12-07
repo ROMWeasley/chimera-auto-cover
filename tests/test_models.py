@@ -13,11 +13,14 @@ import pytest
 
 from chimera_cover.cli import main as cli_main
 from chimera_cover.models import (
+    ALLOWED_DOWNLOAD_HOST_SUFFIXES,
     ALLOWED_DOWNLOAD_HOSTS,
     MAX_REDIRECTS,
     MODEL_REGISTRY,
+    CtcAlignParams,
     MdxNetParams,
     ModelError,
+    ModelFile,
     ModelSpec,
     _SafeRedirectHandler,
     download_model,
@@ -43,40 +46,75 @@ class _ChunkedResponse:
 
 
 class _FakeOpener:
-    def __init__(self, payload: bytes) -> None:
+    def __init__(self, payload: bytes | dict[str, bytes]) -> None:
         self.payload = payload
         self.calls = 0
 
     def open(self, request, timeout: float = 30.0):
         self.calls += 1
+        if isinstance(self.payload, dict):
+            return _ChunkedResponse(self.payload[request.full_url])
         return _ChunkedResponse(self.payload)
 
 
 def test_manifest_specs_are_valid() -> None:
     specs = list_models()
-    assert len(specs) >= 3
+    assert len(specs) >= 5
     for spec in specs:
-        validate_download_url(spec.url, ALLOWED_DOWNLOAD_HOSTS)
-        assert len(spec.sha256) == 64
-        int(spec.sha256, 16)
-        assert spec.sha256 == spec.sha256.lower()
-        assert spec.size_bytes > 0
-        assert spec.stage in ("separate", "dereverb")
+        assert spec.stage in ("separate", "dereverb", "align")
+        assert spec.total_size_bytes > 0
+        assert len(spec.manifest_sha256) == 64
+        int(spec.manifest_sha256, 16)
+        assert spec.manifest_sha256 == spec.manifest_sha256.lower()
         assert spec.attribution.strip()
         assert spec.license_note.strip()
         assert spec.usage_caveat.strip()
-        assert spec.mdx.n_fft % 2 == 0
-        assert 0 < spec.mdx.dim_f <= spec.mdx.n_fft // 2 + 1
-        chunk_size = spec.mdx.hop_length * (spec.mdx.dim_t - 1)
-        assert chunk_size > spec.mdx.n_fft
+
+        files = spec.iter_files()
+        assert len(files) >= 1
+        for mf in files:
+            validate_download_url(mf.url, ALLOWED_DOWNLOAD_HOSTS, ALLOWED_DOWNLOAD_HOST_SUFFIXES)
+            assert len(mf.sha256) == 64
+            int(mf.sha256, 16)
+            assert mf.sha256 == mf.sha256.lower()
+            assert mf.size_bytes > 0
+            assert Path(mf.filename).suffix.lower() not in {".bin", ".pt", ".pth", ".ckpt", ".pkl", ".pickle"}
+
+        if spec.mdx is not None:
+            assert spec.mdx.n_fft % 2 == 0
+            assert 0 < spec.mdx.dim_f <= spec.mdx.n_fft // 2 + 1
+            chunk_size = spec.mdx.hop_length * (spec.mdx.dim_t - 1)
+            assert chunk_size > spec.mdx.n_fft
+        if spec.ctc is not None:
+            assert spec.is_bundle
+            assert spec.ctc.language in ("en", "de")
+            assert spec.ctc.sample_rate == 16_000
+            names = {mf.filename for mf in files}
+            assert {"config.json", "vocab.json", "model.safetensors"}.issubset(names)
+
+
+@pytest.mark.parametrize(
+    "good_url",
+    [
+        "https://huggingface.co/facebook/wav2vec2-base-960h/resolve/rev/model.safetensors",
+        "https://us.aws.cdn.hf.co/repos/blob/model.safetensors",
+        "https://cas-bridge.xethub.hf.co/xet/blob",
+    ],
+)
+def test_validate_download_url_allows_huggingface_hosts(good_url: str) -> None:
+    assert validate_download_url(good_url) == good_url
 
 
 @pytest.mark.parametrize(
     "bad_url",
     [
         "http://github.com/TRvlvr/model_repo/releases/download/tag/model.onnx",
+        "http://huggingface.co/facebook/wav2vec2-base-960h/resolve/rev/model.safetensors",
         "file:///etc/passwd",
         "https://evil.example/model.onnx",
+        "https://evil-cdn.hf.co/model.safetensors",
+        "https://cdn.hf.co.evil.com/model.safetensors",
+        "https://cdn.hf.co/model.safetensors",
         "https://127.0.0.1/model.onnx",
         "https://169.254.169.254/latest/meta-data",
         "https://user:pass@github.com/model.onnx",
@@ -237,12 +275,108 @@ def test_verify_model_rejects_missing_tampered_and_symlink(
         verify_model("test-verify", models_dir=cache_dir)
 
 
+def test_bundle_download_verify_idempotency_and_pickle_rejection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payloads = {
+        "https://huggingface.co/test/repo/resolve/rev1/config.json": b'{"pad_token_id": 0}',
+        "https://huggingface.co/test/repo/resolve/rev1/vocab.json": b'{"<pad>": 0, "A": 1}',
+        "https://huggingface.co/test/repo/resolve/rev1/model.safetensors": b"SAFETENSORS_SYNTH_" * 16,
+    }
+    files = tuple(
+        ModelFile(
+            filename=url.rsplit("/", 1)[-1],
+            url=url,
+            sha256=hashlib.sha256(data).hexdigest(),
+            size_bytes=len(data),
+        )
+        for url, data in payloads.items()
+    )
+    spec = ModelSpec(
+        model_id="test-ctc-bundle",
+        filename="test-ctc-bundle",
+        stage="align",
+        size_bytes=sum(len(d) for d in payloads.values()),
+        attribution="Test",
+        license_note="Apache-2.0",
+        usage_caveat="Synthetic test bundle",
+        ctc=CtcAlignParams(language="en", sample_rate=16_000, repo_id="test/repo", revision="rev1"),
+        files=files,
+    )
+    monkeypatch.setitem(MODEL_REGISTRY, "test-ctc-bundle", spec)
+
+    cache_dir = tmp_path / "bundle_models"
+    opener = _FakeOpener(payloads)
+    dl_updates: list[tuple[int, int]] = []
+    dl_statuses: list[str] = []
+    bundle_dir = download_model(
+        "test-ctc-bundle",
+        models_dir=cache_dir,
+        _opener=opener,  # type: ignore[arg-type]
+        on_progress=lambda d, t: dl_updates.append((d, t)),
+        on_status=dl_statuses.append,
+    )
+    assert bundle_dir == cache_dir.resolve() / "test-ctc-bundle"
+    assert bundle_dir.is_dir()
+    assert opener.calls == 3
+    assert dl_statuses == ["downloading"]
+    assert dl_updates[0] == (0, spec.total_size_bytes)
+    assert dl_updates[-1] == (spec.total_size_bytes, spec.total_size_bytes)
+    assert model_local_status("test-ctc-bundle", models_dir=cache_dir)[0] == "installed"
+    for mf in files:
+        fpath = bundle_dir / mf.filename
+        assert fpath.is_file()
+        assert stat.S_IMODE(fpath.stat().st_mode) == 0o644
+
+    # Cached bundle skips network on subsequent call without --force.
+    ver_statuses: list[str] = []
+    ver_updates: list[tuple[int, int]] = []
+    bundle_dir2 = download_model(
+        "test-ctc-bundle",
+        models_dir=cache_dir,
+        _opener=opener,  # type: ignore[arg-type]
+        on_progress=lambda d, t: ver_updates.append((d, t)),
+        on_status=ver_statuses.append,
+    )
+    assert bundle_dir2 == bundle_dir
+    assert opener.calls == 3
+    assert ver_statuses == ["verifying_cached"]
+    assert ver_updates[-1] == (spec.total_size_bytes, spec.total_size_bytes)
+
+    # Presence of any pickle weight file inside bundle must be rejected.
+    pickle_file = bundle_dir / "pytorch_model.bin"
+    pickle_file.write_bytes(b"unsafe")
+    assert model_local_status("test-ctc-bundle", models_dir=cache_dir)[0] == "corrupt"
+    with pytest.raises(ModelError, match="pickle"):
+        verify_model("test-ctc-bundle", models_dir=cache_dir)
+    pickle_file.unlink()
+
+    # Tampering with a bundle file fails SHA-256 verification.
+    vocab_file = bundle_dir / "vocab.json"
+    vocab_file.write_bytes(b"X" * len(payloads["https://huggingface.co/test/repo/resolve/rev1/vocab.json"]))
+    assert model_local_status("test-ctc-bundle", models_dir=cache_dir)[0] == "corrupt"
+    with pytest.raises(ModelError, match="SHA-256 mismatch"):
+        verify_model("test-ctc-bundle", models_dir=cache_dir)
+
+    # Replacing a bundle file with a symlink fails verification.
+    vocab_file.unlink()
+    outside = tmp_path / "outside_vocab.json"
+    outside.write_bytes(payloads["https://huggingface.co/test/repo/resolve/rev1/vocab.json"])
+    os.symlink(outside, vocab_file)
+    assert model_local_status("test-ctc-bundle", models_dir=cache_dir)[0] == "corrupt"
+    with pytest.raises(ModelError, match="symlink"):
+        verify_model("test-ctc-bundle", models_dir=cache_dir)
+
+
 def test_cli_models_list_and_verify(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     cache_dir = tmp_path / "cli_models"
     assert cli_main(["models", "list", "--models-dir", str(cache_dir)]) == 0
     out = capsys.readouterr().out
     assert "uvr-mdx-voc-ft" in out
     assert "foxjoy-reverb-hq" in out
+    assert "wav2vec2-en" in out
+    assert "wav2vec2-de" in out
 
     assert cli_main(["models", "verify", "--models-dir", str(cache_dir)]) == 0
     assert "no models installed" in capsys.readouterr().out
