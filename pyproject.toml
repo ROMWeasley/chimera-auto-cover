@@ -15,6 +15,7 @@ dependencies = [
   "onnxruntime>=1.22",
   "scipy>=1.14",
   "soundfile>=0.12",
+  "swift-f0>=0.3",
 ]
 
 [dependency-groups]

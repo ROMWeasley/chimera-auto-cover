@@ -13,8 +13,18 @@ from pathlib import Path
 import soundfile as sf
 
 from chimera_cover import __version__
+from chimera_cover.analyze import (
+    DEFAULT_CONFIDENCE_THRESHOLD,
+    DEFAULT_FMAX_HZ,
+    DEFAULT_FMIN_HZ,
+    AnalysisError,
+    analyze_vocals,
+    build_vocalise_song_ir,
+    hz_to_midi,
+    midi_to_note_name,
+)
 from chimera_cover.ingest import IngestError, MediaInfo, ingest_media, probe_media
-from chimera_cover.ir import DEFAULT_SAMPLE_RATE, SongIR, load_song_ir
+from chimera_cover.ir import DEFAULT_SAMPLE_RATE, SongIR, load_song_ir, save_song_ir
 from chimera_cover.models import (
     DEFAULT_VOCAL_MODEL,
     ModelError,
@@ -104,6 +114,28 @@ def build_parser() -> argparse.ArgumentParser:
     sep_p.add_argument("--models-dir", type=Path, default=None, help="Override local model cache directory")
     sep_p.add_argument("--overlap", type=float, default=0.25, help="Chunk overlap ratio in [0.0, 0.75]")
     sep_p.add_argument("--threads", type=int, default=2, help="ONNX Runtime intra-op CPU threads (1-4)")
+
+    analyze_p = sub.add_parser(
+        "analyze", parents=[common], help="Extract 100 Hz F0, breath/expression controls, and notes"
+    )
+    analyze_p.add_argument("input_wav", type=Path, help="Input vocal WAV file (mono or stereo)")
+    analyze_p.add_argument("work_dir", type=Path, help="Output directory for vocal_analysis.json")
+    analyze_p.add_argument("--fmin", type=float, default=DEFAULT_FMIN_HZ, help="Minimum F0 search frequency (Hz)")
+    analyze_p.add_argument("--fmax", type=float, default=DEFAULT_FMAX_HZ, help="Maximum F0 search frequency (Hz)")
+    analyze_p.add_argument(
+        "--confidence",
+        type=float,
+        default=DEFAULT_CONFIDENCE_THRESHOLD,
+        help="Voicing confidence threshold in [0.0, 1.0]",
+    )
+    analyze_p.add_argument("--threads", type=int, default=2, help="ONNX Runtime intra-op CPU threads (1-4)")
+    analyze_p.add_argument(
+        "--vocalise-ir",
+        type=Path,
+        default=None,
+        help="Optional output path for a vowel-vocalise SongIR v1 preview JSON",
+    )
+    analyze_p.add_argument("--vowel", default="ɑ", help="IPA vowel for --vocalise-ir preview")
 
     render_ir_p = sub.add_parser(
         "render-ir", parents=[common], help="Render a RenderRequest JSON via chimera-render"
@@ -543,6 +575,119 @@ def _handle_separate(args: argparse.Namespace, ui: TerminalUI) -> int:
     return 0
 
 
+def _handle_analyze(args: argparse.Namespace, ui: TerminalUI) -> int:
+    active_bar: ProgressBar | None = None
+
+    def _close_bar() -> None:
+        nonlocal active_bar
+        if active_bar is not None:
+            active_bar.finish()
+            active_bar = None
+
+    def _on_stage(stage: str, message: str) -> None:
+        nonlocal active_bar
+        _close_bar()
+        if stage == "f0":
+            active_bar = ui.progress(
+                "Detecting pitch (SwiftF0)",
+                unit="chunks",
+                format_rate=lambda done, elapsed: f"{elapsed / done:.2f}s/chunk" if done > 0 else "",
+            )
+            active_bar.__enter__()
+        else:
+            ui.step(message)
+
+    def _on_progress(stage: str, done: int, total: int) -> None:
+        if stage == "f0" and active_bar is not None:
+            active_bar.update(float(done), float(total))
+            if total > 0 and done >= total:
+                _close_bar()
+
+    try:
+        analysis, out_json = analyze_vocals(
+            args.input_wav,
+            args.work_dir,
+            fmin=args.fmin,
+            fmax=args.fmax,
+            confidence_threshold=args.confidence,
+            num_threads=args.threads,
+            on_stage=_on_stage,
+            on_progress=_on_progress,
+        )
+        _close_bar()
+    except BaseException:
+        if active_bar is not None:
+            active_bar.__exit__(*sys.exc_info())
+        raise
+
+    vocalise_path: Path | None = None
+    if args.vocalise_ir is not None:
+        ir = build_vocalise_song_ir(analysis, vowel=args.vowel)
+        vocalise_path = save_song_ir(ir, args.vocalise_ir)
+
+    if ui.quiet:
+        if out_json is not None:
+            print(f"analysis -> {sanitize_text(out_json)}")
+        if vocalise_path is not None:
+            print(f"vocalise_ir -> {sanitize_text(vocalise_path)}")
+        return 0
+
+    n_frames = len(analysis.frames.f0_hz or ())
+    ctrl_hz = analysis.sample_rate / analysis.hop_samples
+    if (
+        analysis.f0_min_hz is not None
+        and analysis.f0_max_hz is not None
+        and analysis.f0_median_hz is not None
+    ):
+        lo_n = midi_to_note_name(hz_to_midi(analysis.f0_min_hz))
+        hi_n = midi_to_note_name(hz_to_midi(analysis.f0_max_hz))
+        med_n = midi_to_note_name(hz_to_midi(analysis.f0_median_hz))
+        pitch_desc = (
+            f"{lo_n} ({analysis.f0_min_hz:.1f} Hz) - {hi_n} ({analysis.f0_max_hz:.1f} Hz)"
+            f" | median {med_n} ({analysis.f0_median_hz:.1f} Hz)"
+        )
+    else:
+        pitch_desc = "none detected"
+
+    if analysis.vibrato_rate_hz is not None and analysis.vibrato_depth_cents is not None:
+        vib_desc = f"{analysis.vibrato_rate_hz:.2f} Hz, +/-{analysis.vibrato_depth_cents:.0f} cents"
+    else:
+        vib_desc = "none detected"
+
+    pressures = analysis.frames.pressure_cmh2o or []
+    active_p = [p for p in pressures if p > 0.5]
+    if active_p:
+        active_p_sorted = sorted(active_p)
+        med_p = active_p_sorted[len(active_p_sorted) // 2]
+        pressure_desc = f"{min(active_p):.1f}-{max(active_p):.1f} cmH2O (median {med_p:.1f})"
+    else:
+        pressure_desc = "0.0 cmH2O (silent)"
+
+    rows: list[tuple[str, object]] = [
+        ("Duration", f"{format_duration(analysis.duration_sec)} ({n_frames} frames @ {ctrl_hz:.1f} Hz)"),
+        ("Voiced", f"{analysis.voiced_ratio * 100.0:.1f}% | {len(analysis.notes)} notes"),
+        ("Pitch range", pitch_desc),
+        ("Vibrato", vib_desc),
+        ("Pressure", pressure_desc),
+        (
+            "Voice body",
+            f"female={analysis.suggested_body.female:.2f}, child={analysis.suggested_body.child:.2f}",
+        ),
+    ]
+    if out_json is not None:
+        json_size = out_json.stat().st_size if out_json.is_file() else 0
+        rows.append(("Analysis", f"{out_json} ({format_bytes(json_size)})"))
+    if vocalise_path is not None:
+        rows.append(("Vocalise IR", str(vocalise_path)))
+    if analysis.elapsed_sec is not None:
+        rtf = analysis.duration_sec / max(analysis.elapsed_sec, 1e-6)
+        rows.append(("Elapsed", f"{format_duration(analysis.elapsed_sec)} ({rtf:.1f}x realtime)"))
+
+    ui.section("Vocal Analysis")
+    ui.kv_block(rows)
+    return 0
+
+
 def _print_render_output(
     ui: TerminalUI,
     *,
@@ -675,11 +820,21 @@ def main(argv: list[str] | None = None) -> int:
             return _handle_models(args, ui)
         if args.command == "separate":
             return _handle_separate(args, ui)
+        if args.command == "analyze":
+            return _handle_analyze(args, ui)
         if args.command == "render-ir":
             return _handle_render_ir(args, ui)
         if args.command == "render-song":
             return _handle_render_song(args, ui)
-    except (IngestError, ModelError, SeparationError, RenderError, ValueError, FileNotFoundError) as exc:
+    except (
+        IngestError,
+        ModelError,
+        SeparationError,
+        AnalysisError,
+        RenderError,
+        ValueError,
+        FileNotFoundError,
+    ) as exc:
         print(f"error: {sanitize_text(exc)}", file=sys.stderr)
         return 1
 

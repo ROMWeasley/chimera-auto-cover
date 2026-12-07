@@ -40,3 +40,12 @@ SOFTWARE.
 ## Ultimate Vocal Remover (UVR) Models
 
 Stage 1 supports user-downloaded MDX-Net ONNX checkpoints from the [Ultimate Vocal Remover](https://github.com/Anjok07/ultimatevocalremovergui) project (`TRvlvr/model_repo`), including work by `Anjok07`, `aufr33`, `KimberleyJensen`, and `FoxJoy`. Weights are not bundled in this repository and are downloaded locally by the user on demand with SHA-256 verification. Per UVR's MIT attribution notice, credit is provided here to the UVR project and contributors; check each checkpoint's training-dataset restrictions before commercial use.
+
+---
+
+## SwiftF0 (`swift-f0`)
+
+Repository: https://github.com/lars76/swift-f0  
+License: MIT (`Copyright (c) 2025-2026 Lars Nieradzik`)
+
+Stage 2 uses `swift-f0` (code and bundled `model.onnx` weights under MIT) for continuous fundamental frequency (`F0`) tracking and dynamic-programming note segmentation.
