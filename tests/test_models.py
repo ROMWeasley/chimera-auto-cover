@@ -59,9 +59,9 @@ class _FakeOpener:
 
 def test_manifest_specs_are_valid() -> None:
     specs = list_models()
-    assert len(specs) >= 7
+    assert len(specs) >= 8
     for spec in specs:
-        assert spec.stage in ("separate", "dereverb", "align", "transcribe")
+        assert spec.stage in ("separate", "dereverb", "align", "transcribe", "g2p")
         assert spec.total_size_bytes > 0
         assert len(spec.manifest_sha256) == 64
         int(spec.manifest_sha256, 16)
@@ -96,6 +96,11 @@ def test_manifest_specs_are_valid() -> None:
             assert spec.asr.sample_rate == 16_000
             names = {mf.filename for mf in files}
             assert {"config.json", "generation_config.json", "preprocessor_config.json", "vocab.json", "model.safetensors"}.issubset(names)
+        if spec.lexicon is not None:
+            assert not spec.is_bundle
+            assert spec.lexicon.language == "en"
+            assert spec.lexicon.format == "cmudict"
+            assert spec.filename.endswith(".dict")
 
 
 @pytest.mark.parametrize(
@@ -104,6 +109,7 @@ def test_manifest_specs_are_valid() -> None:
         "https://huggingface.co/facebook/wav2vec2-base-960h/resolve/rev/model.safetensors",
         "https://us.aws.cdn.hf.co/repos/blob/model.safetensors",
         "https://cas-bridge.xethub.hf.co/xet/blob",
+        "https://raw.githubusercontent.com/cmusphinx/cmudict/rev/cmudict.dict",
     ],
 )
 def test_validate_download_url_allows_huggingface_hosts(good_url: str) -> None:
@@ -384,6 +390,7 @@ def test_cli_models_list_and_verify(tmp_path: Path, capsys: pytest.CaptureFixtur
     assert "wav2vec2-de" in out
     assert "whisper-base" in out
     assert "whisper-small" in out
+    assert "cmudict-en" in out
 
     assert cli_main(["models", "verify", "--models-dir", str(cache_dir)]) == 0
     assert "no models installed" in capsys.readouterr().out

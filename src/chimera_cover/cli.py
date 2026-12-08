@@ -173,7 +173,7 @@ def build_parser() -> argparse.ArgumentParser:
     trans_p.add_argument(
         "--align",
         action="store_true",
-        help="Also run Stage 3a CTC forced alignment after unloading Whisper",
+        help="Also run CTC forced alignment after unloading Whisper",
     )
     trans_p.add_argument(
         "--align-model",
@@ -436,6 +436,18 @@ def _handle_models(args: argparse.Namespace, ui: TerminalUI) -> int:
                 if spec.asr.repo_id:
                     rev_short = spec.asr.revision[:12] if spec.asr.revision else "pinned"
                     detail_rows.append(("Repo", f"{spec.asr.repo_id} @ {rev_short}"))
+            elif spec.lexicon is not None:
+                # Plain text pronunciation lexicons are single verified files rather than bundles.
+                detail_rows.append(("File", spec.filename))
+                detail_rows.append(
+                    (
+                        "Lexicon",
+                        f"lang={spec.lexicon.language}, format={spec.lexicon.format}",
+                    )
+                )
+                if spec.lexicon.repo_id:
+                    rev_short = spec.lexicon.revision[:12] if spec.lexicon.revision else "pinned"
+                    detail_rows.append(("Repo", f"{spec.lexicon.repo_id} @ {rev_short}"))
             else:
                 detail_rows.append(("Artifact", spec.filename))
             detail_rows.extend(

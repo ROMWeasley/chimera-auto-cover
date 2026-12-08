@@ -2,16 +2,28 @@
 
 Converts an audio or video file into a singing cover synthesized by the [CHIMERA](https://github.com/jamesondh/chimera-vocal-synth) physical vocal-tract model, keeping the original instrumental track.
 
-Work in progress. Currently the Rust renderer (`crates/chimera-render`), `SongIR` v1 schema, Stage 0 `ffmpeg` ingest/remux, Stage 1 pinned model manager + offline `onnxruntime` stem separation, Stage 2 `swift-f0` pitch/expression analysis, Stage 3a/3b offline Whisper ASR & CTC forced alignment (`EN`/`DE`), and CLI entrypoints are implemented.
+Work in progress: media ingest, stem separation, pitch/expression tracking, offline ASR & forced alignment (`EN`/`DE`), EN/DE grapheme-to-phoneme conversion, and Rust `chimera-render` synthesis are implemented; the lyric-to-`SongIR` timeline planner and post-DSP mix/remux CLI are next.
 
-## Planned Pipeline
+## Pipeline
 
-1. **Ingest:** Demux audio from input audio or video files via `ffmpeg`.
-2. **Separate:** Isolate dry lead vocals and instrumental backing track.
-3. **Analyze:** Extract 100 Hz continuous pitch (`F0`), loudness/breath envelope, and English/German lyrics with word timestamps.
-4. **Plan (`SongIR`):** Convert English and German lyrics to CHIMERA-compatible IPA syllables and combine them with the pitch/breath curves in a versioned JSON intermediate representation.
-5. **Synthesize (`chimera-render`):** Render dry vocals (and optional `.tele` vocal-tract telemetry) using the `chimera` Rust engine.
-6. **Mix & Remux:** Apply post-synthesis EQ/compression/reverb, match loudness to the instrumental, and remux with the original video stream if present.
+1. **Ingest:** Demux audio from local audio or video files via `ffmpeg` (`ingest.py`).
+2. **Separate:** Isolate vocals and instrumental backing track offline with MDX-Net ONNX models (`models.py`, `separate.py`).
+3. **Analyze:** Extract 100 Hz continuous pitch (`F0`), breath/expression controls, and note segments with `swift-f0` (`analyze.py`).
+4. **Transcribe & Align:** Transcribe English/German vocals offline with Whisper and force-align lyrics word-by-word with Wav2Vec2 CTC (`transcribe.py`, `align.py`).
+5. **Phonetics & Plan (`SongIR`):** Convert English/German lyrics to CHIMERA-calibrated IPA syllables (`phonetics.py`, `g2p_en.py`, `g2p_de.py`) and assemble `SongIR` (`ir.py`; timeline planner CLI in progress).
+6. **Synthesize & Remux:** Render dry vocals (and optional `.tele` vocal-tract telemetry) with the Rust `chimera-render` binary (`render.py`, `crates/chimera-render/`), then apply post-DSP mixing and video remux (post-DSP mixer in progress).
+
+## Project Layout
+
+| Component | Files | Role |
+|---|---|---|
+| Ingest & Remux | `src/chimera_cover/ingest.py` | Hardened `ffprobe`/`ffmpeg` audio extraction and video remuxing (`-protocol_whitelist file`) |
+| Models & Separation | `src/chimera_cover/models.py`, `separate.py` | HTTPS-allowlisted SHA-256 model downloads and offline MDX-Net ONNX stem separation |
+| Pitch & Expression | `src/chimera_cover/analyze.py` | Streamed `swift-f0` continuous 100 Hz F0, breath/pressure curves, and note segmentation |
+| ASR & Alignment | `src/chimera_cover/transcribe.py`, `align.py` | Offline CPU Whisper transcription and Wav2Vec2 CTC Viterbi forced alignment (`EN`/`DE`) |
+| G2P & IPA | `src/chimera_cover/phonetics.py`, `g2p_en.py`, `g2p_de.py` | CHIMERA IPA normalizer, pinned BSD-2-Clause `cmudict.dict` + MIT EN/DE G2P and syllabifiers |
+| SongIR & Renderer | `src/chimera_cover/ir.py`, `render.py`, `crates/chimera-render/` | Versioned `SongIR` v1 schema and deterministic Rust `chimera` synthesis + `.tele` export |
+| CLI | `src/chimera_cover/cli.py`, `ui.py`, `_proc.py` | Subcommand routing, live progress bars, and sanitized terminal metadata cards |
 
 ## Requirements
 
@@ -28,7 +40,7 @@ cargo test --release --locked
 uv sync --locked && uv run pytest
 ```
 
-## Stage 0–3b CLI Usage
+## CLI Usage
 
 ```bash
 uv run chimera-cover probe input.mp4
@@ -40,6 +52,8 @@ uv run chimera-cover models download whisper-base
 uv run chimera-cover transcribe ./work/vocals.wav ./work --lang en
 uv run chimera-cover models download wav2vec2-en
 uv run chimera-cover align ./work/vocals.wav ./work/lyrics.txt ./work --lang en
+uv run chimera-cover models download cmudict-en
+uv run chimera-cover render-song ./work/vocalise_ir.json ./work/vocalise_dry.wav
 ```
 
 Pass `-q`/`--quiet` or `--no-color` (before or after any subcommand) for minimal output or plain-text logs.

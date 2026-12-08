@@ -20,6 +20,8 @@ ALLOWED_DOWNLOAD_HOSTS = frozenset(
         "github.com",
         "objects.githubusercontent.com",
         "release-assets.githubusercontent.com",
+        # Commit-pinned raw GitHub lexicon files (still verified by exact size + SHA-256).
+        "raw.githubusercontent.com",
         "huggingface.co",
         "cdn-lfs.huggingface.co",
         "cdn-lfs.hf.co",
@@ -36,6 +38,7 @@ DEFAULT_VOCAL_MODEL = "uvr-mdx-voc-ft"
 DEFAULT_DEREVERB_MODEL = "foxjoy-reverb-hq"
 DEFAULT_ALIGN_MODELS: dict[str, str] = {"en": "wav2vec2-en", "de": "wav2vec2-de"}
 DEFAULT_ASR_MODEL = "whisper-base"
+DEFAULT_LEXICON_MODELS: dict[str, str] = {"en": "cmudict-en"}
 
 
 class ModelError(RuntimeError):
@@ -87,6 +90,16 @@ class WhisperAsrParams:
 
 
 @dataclass(frozen=True, slots=True)
+class LexiconParams:
+    """Parameters for a pinned text pronunciation lexicon (e.g. CMUdict)."""
+
+    language: str
+    format: str = "cmudict"
+    repo_id: str = ""
+    revision: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class ModelSpec:
     """Immutable manifest entry for a pinned single-file model or SafeTensors bundle."""
 
@@ -103,6 +116,7 @@ class ModelSpec:
     ctc: CtcAlignParams | None = None
     files: tuple[ModelFile, ...] = ()
     asr: WhisperAsrParams | None = None
+    lexicon: LexiconParams | None = None
 
     @property
     def is_bundle(self) -> bool:
@@ -360,6 +374,24 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
                 ("model.safetensors", 966_995_080, "1d7734884874f1a1513ed9aa760a4f8e97aaa02fd6d93a3a85d27b2ae9ca596b"),
                 *_WHISPER_TOKENIZER_SHARED,
             ),
+        ),
+    ),
+    # Commit-pinned BSD-2-Clause US English pronunciation dictionary (~135k entries).
+    "cmudict-en": ModelSpec(
+        model_id="cmudict-en",
+        filename="cmudict.dict",
+        stage="g2p",
+        url="https://raw.githubusercontent.com/cmusphinx/cmudict/74790861f652b15e4ac49015a90074ad62a27690/cmudict.dict",
+        sha256="81917843c7f44ce2b094ac63873c2c7a4cf802040792c455ba3ca406891c3d22",
+        size_bytes=3_618_488,
+        attribution="Carnegie Mellon University (cmusphinx/cmudict)",
+        license_note="BSD-2-Clause (Carnegie Mellon University, 1993-2015)",
+        usage_caveat="US English pronouncing dictionary (~135k entries) downloaded on demand; OOV words fall back to MIT rules.",
+        lexicon=LexiconParams(
+            language="en",
+            format="cmudict",
+            repo_id="cmusphinx/cmudict",
+            revision="74790861f652b15e4ac49015a90074ad62a27690",
         ),
     ),
 }

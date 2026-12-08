@@ -39,7 +39,7 @@ SOFTWARE.
 
 ## Ultimate Vocal Remover (UVR) Models
 
-Stage 1 supports user-downloaded MDX-Net ONNX checkpoints from the [Ultimate Vocal Remover](https://github.com/Anjok07/ultimatevocalremovergui) project (`TRvlvr/model_repo`), including work by `Anjok07`, `aufr33`, `KimberleyJensen`, and `FoxJoy`. Weights are not bundled in this repository and are downloaded locally by the user on demand with SHA-256 verification. Per UVR's MIT attribution notice, credit is provided here to the UVR project and contributors; check each checkpoint's training-dataset restrictions before commercial use.
+Stem separation supports user-downloaded MDX-Net ONNX checkpoints from the [Ultimate Vocal Remover](https://github.com/Anjok07/ultimatevocalremovergui) project (`TRvlvr/model_repo`), including work by `Anjok07`, `aufr33`, `KimberleyJensen`, and `FoxJoy`. Weights are not bundled in this repository and are downloaded locally by the user on demand with SHA-256 verification. Per UVR's MIT attribution notice, credit is provided here to the UVR project and contributors; check each checkpoint's training-dataset restrictions before commercial use.
 
 ---
 
@@ -48,7 +48,7 @@ Stage 1 supports user-downloaded MDX-Net ONNX checkpoints from the [Ultimate Voc
 Repository: https://github.com/lars76/swift-f0  
 License: MIT (`Copyright (c) 2025-2026 Lars Nieradzik`)
 
-Stage 2 uses `swift-f0` (code and bundled `model.onnx` weights under MIT) for continuous fundamental frequency (`F0`) tracking and dynamic-programming note segmentation.
+Pitch tracking uses `swift-f0` (code and bundled `model.onnx` weights under MIT) for continuous fundamental frequency (`F0`) tracking and dynamic-programming note segmentation.
 
 ---
 
@@ -61,7 +61,7 @@ Stage 2 uses `swift-f0` (code and bundled `model.onnx` weights under MIT) for co
 
 ## Wav2Vec2 CTC Forced Alignment Models
 
-Stage 3a supports user-downloaded SafeTensors bundles (no weights bundled in this repository, SHA-256 verified on download):
+Forced alignment supports user-downloaded SafeTensors bundles (no weights bundled in this repository, SHA-256 verified on download):
 
 - **English (`wav2vec2-en`):** [`facebook/wav2vec2-base-960h`](https://huggingface.co/facebook/wav2vec2-base-960h) — Apache-2.0 (Meta AI; trained on LibriSpeech CC-BY-4.0).
 - **German (`wav2vec2-de`):** [`oliverguhr/wav2vec2-base-german-cv9`](https://huggingface.co/oliverguhr/wav2vec2-base-german-cv9) — MIT (Oliver Guhr; fine-tuned from Apache-2.0 `wav2vec2-base` on Mozilla Common Voice 9.0 CC0-1.0).
@@ -70,7 +70,45 @@ Stage 3a supports user-downloaded SafeTensors bundles (no weights bundled in thi
 
 ## OpenAI Whisper Models
 
-Stage 3b supports user-downloaded SafeTensors bundles (no weights bundled in this repository, SHA-256 verified on download):
+Speech recognition supports user-downloaded SafeTensors bundles (no weights bundled in this repository, SHA-256 verified on download):
 
 - **Multilingual Base (`whisper-base`):** [`openai/whisper-base`](https://huggingface.co/openai/whisper-base) — MIT / Apache-2.0 (OpenAI).
 - **Multilingual Small (`whisper-small`):** [`openai/whisper-small`](https://huggingface.co/openai/whisper-small) — MIT / Apache-2.0 (OpenAI).
+
+---
+
+## CMU Pronouncing Dictionary (`cmudict`)
+
+English G2P supports user-downloaded US English pronouncing dictionary data (not bundled in this repository, SHA-256 verified on download):
+
+- **Repository:** https://github.com/cmusphinx/cmudict
+- **Pinned commit:** `74790861f652b15e4ac49015a90074ad62a27690`
+
+```text
+Copyright (C) 1993-2015 Carnegie Mellon University. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+   The contents of this file are deemed to be source code.
+
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in
+   the documentation and/or other materials provided with the
+   distribution.
+
+THIS SOFTWARE IS PROVIDED BY CARNEGIE MELLON UNIVERSITY ``AS IS'' AND
+ANY EXPRESSED OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL CARNEGIE MELLON UNIVERSITY
+NOR ITS EMPLOYEES BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```

@@ -1,0 +1,628 @@
+"""German (Hochdeutsch) rule-based G2P and CHIMERA syllabifier."""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+
+from chimera_cover.ir import Segment, Syllable
+from chimera_cover.phonetics import (
+    PhoneticsError,
+    is_chimera_vowel,
+    normalize_syllable,
+    split_lyrics_phrases,
+    split_word_spelling,
+    syllabify_segments,
+)
+
+GERMAN_ONSETS: frozenset[str] = frozenset(
+    {
+        "p",
+        "b",
+        "t",
+        "d",
+        "k",
+        "g",
+        "f",
+        "v",
+        "s",
+        "z",
+        "ʃ",
+        "ʒ",
+        "ç",
+        "x",
+        "ʁ",
+        "h",
+        "m",
+        "n",
+        "l",
+        "j",
+        "pf",
+        "ts",
+        "tʃ",
+        "dʒ",
+        "pl",
+        "bl",
+        "kl",
+        "gl",
+        "fl",
+        "ʃl",
+        "pʁ",
+        "bʁ",
+        "tʁ",
+        "dʁ",
+        "kʁ",
+        "gʁ",
+        "fʁ",
+        "ʃʁ",
+        "kn",
+        "gn",
+        "ʃn",
+        "ʃm",
+        "ʃp",
+        "ʃt",
+        "ʃv",
+        "sp",
+        "st",
+        "sk",
+        "kv",
+        "tsv",
+        "pfl",
+        "pfʁ",
+        "ʃpl",
+        "ʃpʁ",
+        "ʃtʁ",
+    }
+)
+
+_INSEPARABLE_PREFIXES = ("ver", "zer", "ent", "emp", "be", "ge", "er", "miss")
+_SEPARABLE_SP_ST_PREFIXES = (
+    "zurück",
+    "wieder",
+    "unter",
+    "über",
+    "nach",
+    "auf",
+    "aus",
+    "ein",
+    "mit",
+    "vor",
+    "weg",
+    "ab",
+    "an",
+    "um",
+    "zu",
+)
+# Words starting with be-/ge-/er- + st/sp where the prefix is part of the stem, not a morpheme boundary.
+_NON_PREFIX_ST_SP_STEMS = ("best", "gest", "erst", "gesp")
+
+_SPELLING_VOWELS = frozenset("aeiouyäöü")
+_BACK_VOWELS_ORTHO = frozenset("aou")
+_FRONT_E_I = frozenset("eiäöyü")
+_CODA_DEVOICE_MAP: dict[str, str] = {
+    "b": "p",
+    "d": "t",
+    "g": "k",
+    "z": "s",
+    "v": "f",
+}
+
+# High-frequency German function words and irregular vowel-length stems.
+# All entries use CHIMERA-calibrated IPA (`u̝` for long /uː/, `ø` for short ü, `ɐ` for vocalic r).
+_CLOSED_CLASS: dict[str, tuple[tuple[str, int], ...]] = {
+    "der": (("d", 0), ("e", 1), ("ʁ", 0)),
+    "die": (("d", 0), ("i", 1)),
+    "das": (("d", 0), ("a", 1), ("s", 0)),
+    "den": (("d", 0), ("e", 1), ("n", 0)),
+    "dem": (("d", 0), ("e", 1), ("m", 0)),
+    "des": (("d", 0), ("ɛ", 1), ("s", 0)),
+    "ein": (("aɪ", 1), ("n", 0)),
+    "eine": (("aɪ", 1), ("n", 0), ("ə", 0)),
+    "in": (("ɪ", 1), ("n", 0)),
+    "im": (("ɪ", 1), ("m", 0)),
+    "an": (("a", 1), ("n", 0)),
+    "am": (("a", 1), ("m", 0)),
+    "ab": (("a", 1), ("p", 0)),
+    "ob": (("ɔ", 1), ("p", 0)),
+    "um": (("ʊ", 1), ("m", 0)),
+    "mit": (("m", 0), ("ɪ", 1), ("t", 0)),
+    "bis": (("b", 0), ("ɪ", 1), ("s", 0)),
+    "was": (("v", 0), ("a", 1), ("s", 0)),
+    "es": (("ɛ", 1), ("s", 0)),
+    "man": (("m", 0), ("a", 1), ("n", 0)),
+    "ich": (("ɪ", 1), ("ç", 0)),
+    "dich": (("d", 0), ("ɪ", 1), ("ç", 0)),
+    "mich": (("m", 0), ("ɪ", 1), ("ç", 0)),
+    "sich": (("z", 0), ("ɪ", 1), ("ç", 0)),
+    "bin": (("b", 0), ("ɪ", 1), ("n", 0)),
+    "hat": (("h", 0), ("a", 1), ("t", 0)),
+    "von": (("f", 0), ("ɔ", 1), ("n", 0)),
+    "vom": (("f", 0), ("ɔ", 1), ("m", 0)),
+    "zum": (("ts", 0), ("ʊ", 1), ("m", 0)),
+    "zur": (("ts", 0), ("u̝", 1), ("ʁ", 0)),
+    "vor": (("f", 0), ("o", 1), ("ʁ", 0)),
+    "für": (("f", 0), ("y", 1), ("ʁ", 0)),
+    "nur": (("n", 0), ("u̝", 1), ("ʁ", 0)),
+    "wir": (("v", 0), ("i", 1), ("ʁ", 0)),
+    "mir": (("m", 0), ("i", 1), ("ʁ", 0)),
+    "dir": (("d", 0), ("i", 1), ("ʁ", 0)),
+    "ihr": (("i", 1), ("ʁ", 0)),
+    "ihm": (("i", 1), ("m", 0)),
+    "ihn": (("i", 1), ("n", 0)),
+    "er": (("e", 1), ("ʁ", 0)),
+    "wer": (("v", 0), ("e", 1), ("ʁ", 0)),
+    "her": (("h", 0), ("e", 1), ("ʁ", 0)),
+    "sehr": (("z", 0), ("e", 1), ("ʁ", 0)),
+    "mehr": (("m", 0), ("e", 1), ("ʁ", 0)),
+    "gut": (("g", 0), ("u̝", 1), ("t", 0)),
+    "rot": (("ʁ", 0), ("o", 1), ("t", 0)),
+    "schön": (("ʃ", 0), ("ø", 1), ("n", 0)),
+    "groß": (("g", 0), ("ʁ", 0), ("o", 1), ("s", 0)),
+    "hoch": (("h", 0), ("o", 1), ("x", 0)),
+    "nach": (("n", 0), ("a", 1), ("x", 0)),
+    "buch": (("b", 0), ("u̝", 1), ("x", 0)),
+    "fuß": (("f", 0), ("u̝", 1), ("s", 0)),
+    "tag": (("t", 0), ("a", 1), ("k", 0)),
+    "weg": (("v", 0), ("e", 1), ("k", 0)),
+    "mond": (("m", 0), ("o", 1), ("n", 0), ("t", 0)),
+    "bist": (("b", 0), ("ɪ", 1), ("s", 0), ("t", 0)),
+}
+
+_DE_ONES = (
+    "null",
+    "eins",
+    "zwei",
+    "drei",
+    "vier",
+    "fünf",
+    "sechs",
+    "sieben",
+    "acht",
+    "neun",
+    "zehn",
+    "elf",
+    "zwölf",
+    "dreizehn",
+    "vierzehn",
+    "fünfzehn",
+    "sechzehn",
+    "siebzehn",
+    "achtzehn",
+    "neunzehn",
+)
+_DE_TENS = (
+    "",
+    "",
+    "zwanzig",
+    "dreißig",
+    "vierzig",
+    "fünfzig",
+    "sechzig",
+    "siebzig",
+    "achtzig",
+    "neunzig",
+)
+
+_DE_WORD_RE = re.compile(r"[A-Za-zÄÖÜäöüß0-9][A-Za-zÄÖÜäöüß0-9'\-]*")
+
+
+def _int_to_german_word(value: int) -> str:
+    if value < 20:
+        return _DE_ONES[value]
+    if value < 100:
+        tens, rem = divmod(value, 10)
+        if rem == 0:
+            return _DE_TENS[tens]
+        unit = "ein" if rem == 1 else _DE_ONES[rem]
+        return f"{unit}und{_DE_TENS[tens]}"
+    return " ".join(_DE_ONES[int(ch)] for ch in str(value))
+
+
+def _has_vowel_earlier(word: str, idx: int) -> bool:
+    return any(ch in _SPELLING_VOWELS for ch in word[:idx])
+
+
+def _is_long_vowel_context(word: str, after_idx: int) -> bool:
+    """Estimate Hochdeutsch vowel tenseness/length from the following orthographic context."""
+    rest = word[after_idx:]
+    if not rest:
+        return True
+
+    # Silent Dehnungs-h before consonant/end or hiatus vowel, or following ß, marks long vowels.
+    if rest[0] == "h" and (len(rest) == 1 or rest[1] not in _SPELLING_VOWELS or rest[1] == "e"):
+        return True
+    if rest[0] == "ß":
+        return True
+
+    # Two-letter consonant digraphs/clusters force a short vowel unless covered above.
+    if rest.startswith(("ck", "tz", "ss", "ng", "nk", "sch", "ch", "pf")):
+        return False
+    if rest[0] in ("x", "z"):
+        return False
+
+    # Count consecutive consonant letters after the vowel.
+    cons_run = 0
+    for ch in rest:
+        if ch in _SPELLING_VOWELS:
+            break
+        cons_run += 1
+
+    # Single consonant before vowel (open syllable) or single final consonant -> tense/long.
+    return cons_run <= 1
+
+
+def _is_sp_st_onset(word: str, idx: int) -> bool:
+    """Return True if `sp`/`st` at idx sits at a word or prefix-stem onset (`ʃp`/`ʃt`)."""
+    if idx == 0:
+        return True
+    if any(word.startswith(stem) for stem in _NON_PREFIX_ST_SP_STEMS):
+        return False
+    prefix = word[:idx]
+    return prefix in _INSEPARABLE_PREFIXES or prefix in _SEPARABLE_SP_ST_PREFIXES
+
+
+def _match_inseparable_prefix(word: str) -> str | None:
+    if any(word.startswith(stem) for stem in _NON_PREFIX_ST_SP_STEMS):
+        return None
+    for prefix in _INSEPARABLE_PREFIXES:
+        if word.startswith(prefix) and len(word) > len(prefix) + 1:
+            if any(ch in _SPELLING_VOWELS for ch in word[len(prefix) :]):
+                return prefix
+    return None
+
+
+def german_word_to_segments(word: str) -> list[Segment]:
+    """Convert one German word into CHIMERA-compatible Segments before syllabification."""
+    # Use .lower() instead of .casefold() so `ß` is preserved rather than expanded to `ss`.
+    normalized = unicodedata.normalize("NFC", word).replace("\u2019", "'").replace("\u2018", "'").strip().lower()
+    clean = normalized.strip("'")
+    if not clean:
+        return []
+
+    if clean.isdigit():
+        expanded = _int_to_german_word(int(clean))
+        segs: list[Segment] = []
+        for token in expanded.split():
+            segs.extend(german_word_to_segments(token))
+        return segs
+
+    if "'" in clean:
+        # Handle poetic/colloquial elisions such as `geht's` -> `geht` + `s`.
+        parts = [p for p in clean.split("'") if p]
+        if len(parts) == 2 and parts[1] == "s":
+            segs = german_word_to_segments(parts[0])
+            segs.append(Segment(ipa="s", stress=0))
+            return segs
+        clean = "".join(parts)
+
+    if clean in _CLOSED_CLASS:
+        return [Segment(ipa=ipa, stress=stress) for ipa, stress in _CLOSED_CLASS[clean]]
+
+    prefix = _match_inseparable_prefix(clean)
+    phones: list[tuple[str, bool]] = []  # (ipa, vowel_is_reduced_ending)
+    i = 0
+    n = len(clean)
+    last_ortho_vowel = ""
+
+    while i < n:
+        ch = clean[i]
+
+        # 1. Multi-letter consonant clusters and affricates.
+        if clean.startswith("tsch", i):
+            phones.append(("tʃ", False))
+            i += 4
+            continue
+        if clean.startswith("sch", i):
+            phones.append(("ʃ", False))
+            i += 3
+            continue
+        if clean.startswith("chs", i) and (i + 3 == n or clean[i + 3] not in _SPELLING_VOWELS):
+            phones.extend([("k", False), ("s", False)])
+            i += 3
+            continue
+        if clean.startswith("pf", i):
+            phones.append(("pf", False))
+            i += 2
+            continue
+        if clean.startswith(("tz", "ck", "ph", "th", "rh"), i):
+            pair = clean[i : i + 2]
+            mapped = {"tz": "ts", "ck": "k", "ph": "f", "th": "t", "rh": "ʁ"}[pair]
+            phones.append((mapped, False))
+            i += 2
+            continue
+        if clean.startswith("qu", i):
+            phones.extend([("k", False), ("v", False)])
+            i += 2
+            continue
+        if clean.startswith("ng", i):
+            phones.append(("ŋ", False))
+            i += 2
+            continue
+        if clean.startswith("nk", i):
+            phones.extend([("ŋ", False), ("k", False)])
+            i += 2
+            continue
+        if clean.startswith("ch", i):
+            if i == 0 and i + 2 < n and clean[i + 2] in ("a", "o", "u", "l", "r"):
+                phones.append(("k", False))
+            elif last_ortho_vowel in _BACK_VOWELS_ORTHO and i > 0 and clean[i - 1] in _BACK_VOWELS_ORTHO:
+                phones.append(("x", False))
+            else:
+                phones.append(("ç", False))
+            i += 2
+            continue
+        if clean.startswith(("sp", "st"), i):
+            stop = clean[i + 1]
+            sibilant = "ʃ" if _is_sp_st_onset(clean, i) else "s"
+            phones.extend([(sibilant, False), (stop, False)])
+            i += 2
+            continue
+
+        # 2. Unstressed word-final endings (`-ig`, `-er`, `-e`, `-en`, `-el`, `-em`, `-es`).
+        if _has_vowel_earlier(clean, i):
+            rem = clean[i:]
+            if rem == "ig":
+                phones.extend([("ɪ", True), ("ç", False)])
+                break
+            if rem in ("er", "ern", "ers", "ert"):
+                phones.append(("ɐ", True))
+                for tail in rem[2:]:
+                    phones.append((tail, False))
+                break
+            if rem in ("e", "en", "el", "em", "es"):
+                phones.append(("ə", True))
+                for tail in rem[1:]:
+                    phones.append((tail, False))
+                break
+
+        # 3. Diphthongs and long vowel digraphs.
+        if clean.startswith(("äu", "eu"), i):
+            phones.append(("ɔɪ", False))
+            last_ortho_vowel = "äu"
+            i += 2
+            continue
+        if clean.startswith("au", i):
+            phones.append(("aʊ", False))
+            last_ortho_vowel = "a"
+            i += 2
+            continue
+        if clean.startswith(("ei", "ai", "ey", "ay"), i):
+            phones.append(("aɪ", False))
+            last_ortho_vowel = "i"
+            i += 2
+            continue
+        if clean.startswith("ie", i):
+            phones.append(("i", False))
+            last_ortho_vowel = "i"
+            i += 2
+            if i < n and clean[i] == "h" and (i + 1 == n or clean[i + 1] not in _SPELLING_VOWELS):
+                i += 1
+            continue
+        if clean.startswith(("aa", "ee", "oo"), i):
+            long_pair = {"aa": "a", "ee": "e", "oo": "o"}[clean[i : i + 2]]
+            phones.append((long_pair, False))
+            last_ortho_vowel = clean[i]
+            i += 2
+            continue
+
+        # 4. Single vowels with length/tenseness context.
+        if ch in _SPELLING_VOWELS:
+            # Unstressed inseparable `be-` / `ge-` prefix vowel reduces to schwa.
+            if prefix in ("be", "ge") and i == 1:
+                phones.append(("ə", True))
+                last_ortho_vowel = ch
+                i += 1
+                continue
+
+            is_long = _is_long_vowel_context(clean, i + 1)
+            if ch == "a":
+                ipa = "a"
+            elif ch == "ä":
+                ipa = "ɛ"
+            elif ch == "e":
+                ipa = "e" if is_long else "ɛ"
+            elif ch == "i":
+                ipa = "i" if is_long else "ɪ"
+            elif ch == "o":
+                ipa = "o" if is_long else "ɔ"
+            elif ch == "u":
+                # CHIMERA calibrated `/uː/` uses `u̝` rather than English-fronted `u`.
+                ipa = "u̝" if is_long else "ʊ"
+            elif ch == "ö":
+                ipa = "ø" if is_long else "œ"
+            else:
+                # `ü` / `y`: CHIMERA lacks `ʏ`, so short/lax ü maps to `ø`.
+                ipa = "y" if is_long else "ø"
+
+            phones.append((ipa, False))
+            last_ortho_vowel = ch
+            i += 1
+            # Consume silent Dehnungs-h so it is not emitted as /h/.
+            if i < n and clean[i] == "h" and (i + 1 == n or clean[i + 1] not in _SPELLING_VOWELS or clean[i + 1] == "e"):
+                i += 1
+            continue
+
+        # 5. Single consonants (with doubled consonant collapse).
+        if ch in ("ß",) or clean.startswith("ss", i):
+            phones.append(("s", False))
+            i += 2 if clean.startswith("ss", i) else 1
+            continue
+        if ch == "s":
+            prev_v = i > 0 and clean[i - 1] in _SPELLING_VOWELS
+            next_v = i + 1 < n and clean[i + 1] in _SPELLING_VOWELS
+            phones.append(("z" if (i == 0 and next_v) or (prev_v and next_v) else "s", False))
+            i += 1
+            continue
+        if ch == "w":
+            phones.append(("v", False))
+            i += 1
+            continue
+        if ch == "v":
+            prev_v = i > 0 and clean[i - 1] in _SPELLING_VOWELS
+            next_v = i + 1 < n and clean[i + 1] in _SPELLING_VOWELS
+            phones.append(("v" if prev_v and next_v else "f", False))
+            i += 1
+            continue
+        if ch == "z":
+            phones.append(("ts", False))
+            i += 1
+            continue
+        if ch == "x":
+            phones.extend([("k", False), ("s", False)])
+            i += 1
+            continue
+        if ch == "c":
+            next_ch = clean[i + 1] if i + 1 < n else ""
+            phones.append(("ts" if next_ch in _FRONT_E_I else "k", False))
+            i += 1
+            continue
+        if ch == "h":
+            next_v = i + 1 < n and clean[i + 1] in _SPELLING_VOWELS
+            if next_v and (i == 0 or clean[i - 1] not in _SPELLING_VOWELS):
+                phones.append(("h", False))
+            i += 1
+            continue
+        if ch == "r":
+            phones.append(("ʁ", False))
+            i += 2 if clean.startswith("rr", i) else 1
+            continue
+
+        simple_map = {
+            "b": "b",
+            "d": "d",
+            "f": "f",
+            "g": "g",
+            "j": "j",
+            "k": "k",
+            "l": "l",
+            "m": "m",
+            "n": "n",
+            "p": "p",
+            "t": "t",
+        }
+        if ch in simple_map:
+            phones.append((simple_map[ch], False))
+            if i + 1 < n and clean[i + 1] == ch:
+                i += 2
+            else:
+                i += 1
+            continue
+
+        i += 1
+
+    # Assign primary stress to the first stem vowel (skipping inseparable prefixes when present).
+    vowel_positions = [idx for idx, (ipa, _) in enumerate(phones) if is_chimera_vowel(ipa)]
+    stressed_idx: int | None = None
+    if vowel_positions:
+        if prefix is not None and len(vowel_positions) >= 2:
+            stressed_idx = vowel_positions[1]
+        else:
+            stressed_idx = vowel_positions[0]
+
+    return [
+        Segment(ipa=ipa, stress=1 if idx == stressed_idx else 0)
+        for idx, (ipa, _) in enumerate(phones)
+    ]
+
+
+class GermanG2P:
+    """Hochdeutsch MIT rule-based grapheme-to-phoneme and syllable converter."""
+
+    def word_to_segments(self, word: str) -> list[Segment]:
+        """Convert one German word (with optional hyphens) into pre-syllable Segments."""
+        clean = unicodedata.normalize("NFC", word).strip()
+        if not clean:
+            return []
+        if "-" in clean:
+            segs: list[Segment] = []
+            for part in clean.split("-"):
+                if part:
+                    segs.extend(german_word_to_segments(part))
+            return segs
+        return german_word_to_segments(clean)
+
+    def word_to_syllables(self, word: str) -> list[Syllable]:
+        """Convert one German word into CHIMERA-calibrated Syllables."""
+        normalized_word = unicodedata.normalize("NFC", word).replace("\u2019", "'").replace("\u2018", "'").strip()
+        if not normalized_word:
+            return []
+
+        parts = [p for p in normalized_word.split("-") if p] or [normalized_word]
+        out: list[Syllable] = []
+
+        for part in parts:
+            segs = german_word_to_segments(part)
+            if not segs:
+                continue
+
+            grouped = syllabify_segments(segs, GERMAN_ONSETS)
+            if not grouped:
+                grouped = [(segs, Segment(ipa="ə", stress=0), [])]
+
+            spellings = (
+                [part] + ["~"] * (len(grouped) - 1)
+                if len(parts) > 1
+                else split_word_spelling(part, len(grouped), language="de")
+            )
+            for idx, (onset, nucleus, coda) in enumerate(grouped):
+                # 1. Onset: fortis stops after `/ʃ/` or `/s/` are unaspirated (`Spiel`, `Stein`).
+                adj_onset: list[Segment] = []
+                for pos, seg in enumerate(onset):
+                    if pos > 0 and onset[pos - 1].ipa in ("ʃ", "s") and seg.ipa in ("p", "t", "k"):
+                        adj_onset.append(
+                            Segment(
+                                ipa=seg.ipa,
+                                stress=seg.stress,
+                                aspirated=False if seg.aspirated is None else seg.aspirated,
+                            )
+                        )
+                    else:
+                        adj_onset.append(seg)
+
+                # 2. Coda: vocalize coda `/ʁ/` to 70 ms `[ɐ]` (`hier`, `mehr`, `Herz`), map coda
+                #    `/l/` to CHIMERA clear lateral `l̪`, and apply Auslautverhärtung devoicing.
+                adj_coda: list[Segment] = []
+                for pos, seg in enumerate(coda):
+                    if pos == 0 and seg.ipa == "ʁ":
+                        adj_coda.append(Segment(ipa="ɐ", dur=0.07))
+                    elif seg.ipa == "l":
+                        adj_coda.append(Segment(ipa="l̪", stress=seg.stress))
+                    elif seg.ipa in _CODA_DEVOICE_MAP:
+                        adj_coda.append(Segment(ipa=_CODA_DEVOICE_MAP[seg.ipa], stress=seg.stress))
+                    else:
+                        adj_coda.append(seg)
+
+                out.append(
+                    normalize_syllable(
+                        Syllable(
+                            text=spellings[idx] if idx < len(spellings) else "~",
+                            onset=adj_onset,
+                            nucleus=nucleus,
+                            coda=adj_coda,
+                            word_end=False,
+                            phrase_end=False,
+                        )
+                    )
+                )
+
+        if out:
+            out[-1].word_end = True
+        return out
+
+    def text_to_syllables(self, text: str) -> list[Syllable]:
+        """Convert German lyrics text into Syllables with word/phrase boundaries."""
+        if not isinstance(text, str):
+            raise PhoneticsError("lyrics text must be a string")
+
+        out: list[Syllable] = []
+        for chunk in split_lyrics_phrases(text):
+            if chunk and chunk[0] in ".,;:!?\n":
+                if out:
+                    out[-1].phrase_end = True
+                continue
+            for match in _DE_WORD_RE.finditer(chunk):
+                out.extend(self.word_to_syllables(match.group(0)))
+
+        if out:
+            out[-1].phrase_end = True
+        return out

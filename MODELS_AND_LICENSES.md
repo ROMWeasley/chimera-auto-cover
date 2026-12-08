@@ -2,20 +2,23 @@
 
 This repository does **not** bundle or distribute any pretrained neural model weights, copyrighted audio, or copyrighted lyrics. When models are downloaded locally on demand, each model remains governed by its own code and weight licenses.
 
-## Planned Models and Tools
+## Models and External Tools
 
-| Stage | Tool / Model | Code License | Weight / Data License & Caveats |
+| Component | Tool / Model | Code License | Weight / Data License & Caveats |
 |---|---|---|---|
 | Audio / Video I/O | System `ffmpeg` (invoked as external CLI subprocess) | LGPL / GPL (system binary, not linked) | Depends on the user's system `ffmpeg` build |
 | Audio File I/O | `soundfile` + `libsndfile` (dynamically loaded via CFFI) | BSD-3-Clause (`soundfile`) / LGPL-2.1 (`libsndfile`) | Pure audio container I/O; not bundled in repository |
-| Stem Separation & De-Reverb | Direct `onnxruntime` inference on user-downloaded RoFormer / MDX-Net ONNX checkpoints (avoids `diffq` CC-BY-NC-4.0) | MIT (`onnxruntime`) / BSD-3-Clause (`scipy`) | Community checkpoints trained on **MUSDB18 / MUSDB18-HQ** carry **non-commercial / research** dataset restrictions; check each model card before commercial use |
+| Stem Separation & De-Reverb | Direct `onnxruntime` inference on user-downloaded MDX-Net ONNX checkpoints | MIT (`onnxruntime`) / BSD-3-Clause (`scipy`) | Community checkpoints trained on **MUSDB18 / MUSDB18-HQ** carry **non-commercial / research** dataset restrictions; check each model card before commercial use |
 | Continuous Pitch (F0) | `swift-f0` (bundles a `135 KB` MIT `model.onnx`) | MIT | MIT (`swift-f0` code and bundled ONNX weights) |
-| Speech Recognition (ASR) | `transformers` `WhisperForConditionalGeneration` + `openai/whisper-base` / `openai/whisper-small` (SafeTensors, avoiding GPL `av` codec wheels) | Apache-2.0 / MIT | MIT / Apache-2.0 (OpenAI Whisper SafeTensors weights) |
+| Speech Recognition (ASR) | `transformers` `WhisperForConditionalGeneration` + `openai/whisper-base` / `openai/whisper-small` (SafeTensors) | Apache-2.0 / MIT | MIT / Apache-2.0 (OpenAI Whisper SafeTensors weights) |
 | Forced Alignment (EN / DE) | `facebook/wav2vec2-base-960h` (EN), `oliverguhr/wav2vec2-base-german-cv9` (DE) | Apache-2.0 / MIT | Apache-2.0 (EN) / MIT (DE, trained on Mozilla Common Voice 9.0 CC0-1.0); SafeTensors only |
+| Grapheme-to-Phoneme (G2P) | `cmusphinx/cmudict` + MIT EN/DE rule-based G2P & CHIMERA IPA normalizer | MIT | BSD-2-Clause (`cmudict.dict`, downloaded on demand) |
 | Loudness Normalization | `pyloudnorm` | MIT | Pure DSP, no weights |
 | Vocal Tract Synthesis | `chimera` (Rust crate, deterministic physics) | MIT | No neural weights; embedded formant/physics tables are MIT |
 
-## Stage 1 Pinned Checkpoints (`chimera-cover models`)
+## Pinned Downloads (`chimera-cover models`)
+
+### Stem Separation & De-Reverb
 
 | Model ID | Filename | Stage | Upstream Source | License & Caveats |
 |---|---|---|---|---|
@@ -23,16 +26,22 @@ This repository does **not** bundle or distribute any pretrained neural model we
 | `kim-vocal-2` | `Kim_Vocal_2.onnx` | `separate` | `TRvlvr/model_repo` (`all_public_uvr_models`) | UVR MIT attribution requested (Kimberley Jensen); verify dataset restrictions before commercial use |
 | `foxjoy-reverb-hq` | `Reverb_HQ_By_FoxJoy.onnx` | `dereverb` | `TRvlvr/model_repo` (`all_public_uvr_models`) | UVR MIT attribution requested (FoxJoy); verify dataset restrictions before commercial use |
 
-## Stage 3a Pinned Forced Alignment Checkpoints (`chimera-cover models`)
+### Forced Alignment (EN / DE)
 
 | Model ID | Bundle Dir | Stage | Upstream Source & Revision | License & Caveats |
 |---|---|---|---|---|
 | `wav2vec2-en` | `wav2vec2-base-960h` | `align` | `facebook/wav2vec2-base-960h` (`22aad52d435e`) | Apache-2.0 (`model.safetensors`, trained on LibriSpeech CC-BY-4.0) |
 | `wav2vec2-de` | `wav2vec2-base-german-cv9` | `align` | `oliverguhr/wav2vec2-base-german-cv9` (`e3c2cb317c77`) | MIT (`model.safetensors`, fine-tuned from Apache-2.0 `wav2vec2-base` on Common Voice 9.0 CC0-1.0) |
 
-## Stage 3b Pinned Speech Recognition Checkpoints (`chimera-cover models`)
+### Speech Recognition (ASR)
 
 | Model ID | Bundle Dir | Stage | Upstream Source & Revision | License & Caveats |
 |---|---|---|---|---|
 | `whisper-base` | `whisper-base` | `transcribe` | `openai/whisper-base` (`e37978b90ca9`) | MIT / Apache-2.0 (`model.safetensors`, multilingual EN/DE ASR) |
 | `whisper-small` | `whisper-small` | `transcribe` | `openai/whisper-small` (`973afd24965f`) | MIT / Apache-2.0 (`model.safetensors`, higher-accuracy multilingual EN/DE ASR) |
+
+### Pronunciation Lexicon (EN)
+
+| Model ID | Filename | Stage | Upstream Source & Revision | License & Caveats |
+|---|---|---|---|---|
+| `cmudict-en` | `cmudict.dict` | `g2p` | `cmusphinx/cmudict` (`74790861f652`) | BSD-2-Clause (Carnegie Mellon University); downloaded on demand, OOV words use MIT rules |
