@@ -1,4 +1,4 @@
-"""Offline tests for Stage 3b SafeTensors Whisper ASR transcription."""
+"""Offline tests for SafeTensors Whisper ASR transcription."""
 
 from __future__ import annotations
 

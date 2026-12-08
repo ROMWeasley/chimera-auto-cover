@@ -1,4 +1,4 @@
-"""Stage 1 offline MDX-Net stem separation and de-reverb via onnxruntime."""
+"""Offline MDX-Net stem separation and de-reverb via onnxruntime."""
 
 from __future__ import annotations
 
@@ -91,7 +91,7 @@ def compute_audio_stats(
 
 @dataclass(slots=True)
 class SeparationResult:
-    """Output paths and metadata produced by Stage 1 stem separation."""
+    """Output paths and metadata produced by stem separation."""
 
     vocals_path: Path
     instrumental_path: Path

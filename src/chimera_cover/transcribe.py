@@ -1,4 +1,4 @@
-"""Stage 3b offline CPU Whisper speech recognition for English and German vocals."""
+"""Offline CPU Whisper speech recognition for English and German vocals."""
 
 from __future__ import annotations
 
@@ -85,7 +85,7 @@ class TranscriptSegment:
 
 @dataclass(slots=True)
 class Transcript:
-    """Versioned Stage 3b Whisper vocal transcription artifact."""
+    """Versioned Whisper vocal transcription artifact."""
 
     source_path: str
     language: str
@@ -176,7 +176,7 @@ class Transcript:
 
 @dataclass(slots=True)
 class TranscribeResult:
-    """Outputs produced by Stage 3b Whisper vocal transcription."""
+    """Outputs produced by Whisper vocal transcription."""
 
     transcript: Transcript
     transcript_path: Path | None = None

@@ -1,4 +1,4 @@
-"""Stage 0 hardened media probing, audio extraction, and video remuxing via ffmpeg."""
+"""Hardened media probing, audio extraction, and video remuxing via ffmpeg."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Offline tests for Stage 3a SafeTensors Wav2Vec2 CTC forced alignment."""
+"""Offline tests for SafeTensors Wav2Vec2 CTC forced alignment."""
 
 from __future__ import annotations
 

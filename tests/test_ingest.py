@@ -1,4 +1,4 @@
-"""Tests for Stage 0 hardened ffmpeg/ffprobe media ingest and remux."""
+"""Tests for hardened ffmpeg/ffprobe media ingest and remux."""
 
 from __future__ import annotations
 

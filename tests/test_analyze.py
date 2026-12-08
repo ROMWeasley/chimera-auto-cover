@@ -1,4 +1,4 @@
-"""Offline tests for Stage 2 SwiftF0 pitch tracking, acoustic controls, and analysis CLI."""
+"""Offline tests for SwiftF0 pitch tracking, acoustic controls, and analysis CLI."""
 
 from __future__ import annotations
 

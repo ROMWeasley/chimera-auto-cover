@@ -1,4 +1,4 @@
-"""Stage 2 offline continuous F0 detection, breath/expression tracking, and note analysis."""
+"""Offline continuous F0 detection, breath/expression tracking, and note analysis."""
 
 from __future__ import annotations
 
@@ -126,7 +126,7 @@ def _round_track(values: list[float] | None, decimals: int) -> list[float] | Non
 
 @dataclass(slots=True)
 class VocalAnalysis:
-    """Versioned Stage 2 vocal pitch, expression, and note analysis artifact."""
+    """Versioned vocal pitch, expression, and note analysis artifact."""
 
     source_path: str
     duration_sec: float
@@ -618,7 +618,7 @@ def build_vocalise_song_ir(
     body: BodyMix | None = None,
     epilarynx: float | None = 0.45,
 ) -> SongIR:
-    """Build a renderable vowel-vocalise SongIR preview from Stage 2 analysis."""
+    """Build a renderable vowel-vocalise SongIR preview from vocal analysis."""
     analysis.validate()
     if not isinstance(vowel, str) or not vowel.strip():
         raise ValueError("vowel must be a non-empty IPA string")

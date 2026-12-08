@@ -1,4 +1,4 @@
-"""Stage 3a offline Wav2Vec2 CTC forced alignment for English and German lyrics."""
+"""Offline Wav2Vec2 CTC forced alignment for English and German lyrics."""
 
 from __future__ import annotations
 
@@ -113,7 +113,7 @@ class AlignedWord:
 
 @dataclass(slots=True)
 class LyricsAlignment:
-    """Versioned Stage 3a word-level forced alignment artifact."""
+    """Versioned word-level forced alignment artifact."""
 
     source_path: str
     language: str

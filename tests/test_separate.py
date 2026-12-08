@@ -1,4 +1,4 @@
-"""Offline tests for Stage 1 MDX-Net STFT/iSTFT, resampling, and ONNX stem separation."""
+"""Offline tests for MDX-Net STFT/iSTFT, resampling, and ONNX stem separation."""
 
 from __future__ import annotations
 
