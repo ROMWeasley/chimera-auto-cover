@@ -2,7 +2,7 @@
 
 Converts an audio or video file into a singing cover synthesized by the [CHIMERA](https://github.com/jamesondh/chimera-vocal-synth) physical vocal-tract model, keeping the original instrumental track.
 
-Work in progress. Currently the Rust renderer (`crates/chimera-render`), `SongIR` v1 schema, Stage 0 `ffmpeg` ingest/remux, Stage 1 pinned model manager + offline `onnxruntime` stem separation, Stage 2 `swift-f0` pitch/expression analysis, Stage 3a offline CTC forced alignment (`EN`/`DE`), and CLI entrypoints are implemented.
+Work in progress. Currently the Rust renderer (`crates/chimera-render`), `SongIR` v1 schema, Stage 0 `ffmpeg` ingest/remux, Stage 1 pinned model manager + offline `onnxruntime` stem separation, Stage 2 `swift-f0` pitch/expression analysis, Stage 3a/3b offline Whisper ASR & CTC forced alignment (`EN`/`DE`), and CLI entrypoints are implemented.
 
 ## Planned Pipeline
 
@@ -28,7 +28,7 @@ cargo test --release --locked
 uv sync --locked && uv run pytest
 ```
 
-## Stage 0–3a CLI Usage
+## Stage 0–3b CLI Usage
 
 ```bash
 uv run chimera-cover probe input.mp4
@@ -36,8 +36,10 @@ uv run chimera-cover ingest input.mp4 ./work
 uv run chimera-cover models download uvr-mdx-voc-ft
 uv run chimera-cover separate ./work/audio_48k.wav ./work
 uv run chimera-cover analyze ./work/vocals.wav ./work --vocalise-ir ./work/vocalise_ir.json
+uv run chimera-cover models download whisper-base
+uv run chimera-cover transcribe ./work/vocals.wav ./work --lang en
 uv run chimera-cover models download wav2vec2-en
-uv run chimera-cover align ./work/vocals.wav lyrics.txt ./work --lang en
+uv run chimera-cover align ./work/vocals.wav ./work/lyrics.txt ./work --lang en
 ```
 
 Pass `-q`/`--quiet` or `--no-color` (before or after any subcommand) for minimal output or plain-text logs.

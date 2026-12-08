@@ -35,6 +35,7 @@ DOWNLOAD_CHUNK_BYTES = 65_536
 DEFAULT_VOCAL_MODEL = "uvr-mdx-voc-ft"
 DEFAULT_DEREVERB_MODEL = "foxjoy-reverb-hq"
 DEFAULT_ALIGN_MODELS: dict[str, str] = {"en": "wav2vec2-en", "de": "wav2vec2-de"}
+DEFAULT_ASR_MODEL = "whisper-base"
 
 
 class ModelError(RuntimeError):
@@ -76,6 +77,16 @@ class CtcAlignParams:
 
 
 @dataclass(frozen=True, slots=True)
+class WhisperAsrParams:
+    """Parameters for a pinned SafeTensors Whisper ASR bundle."""
+
+    sample_rate: int = 16_000
+    repo_id: str = ""
+    revision: str = ""
+    multilingual: bool = True
+
+
+@dataclass(frozen=True, slots=True)
 class ModelSpec:
     """Immutable manifest entry for a pinned single-file model or SafeTensors bundle."""
 
@@ -91,6 +102,7 @@ class ModelSpec:
     mdx: MdxNetParams | None = None
     ctc: CtcAlignParams | None = None
     files: tuple[ModelFile, ...] = ()
+    asr: WhisperAsrParams | None = None
 
     @property
     def is_bundle(self) -> bool:
@@ -119,6 +131,34 @@ class ModelSpec:
         manifest_text = "\n".join(f"{f.filename}:{f.sha256}" for f in self.files)
         return hashlib.sha256(manifest_text.encode("utf-8")).hexdigest()
 
+
+def _hf_bundle_files(
+    repo_id: str,
+    revision: str,
+    entries: tuple[tuple[str, int, str], ...],
+) -> tuple[ModelFile, ...]:
+    base_url = f"https://huggingface.co/{repo_id}/resolve/{revision}"
+    return tuple(
+        ModelFile(
+            filename=filename,
+            url=f"{base_url}/{filename}",
+            sha256=sha256,
+            size_bytes=size_bytes,
+        )
+        for filename, size_bytes, sha256 in entries
+    )
+
+
+_WHISPER_TOKENIZER_SHARED: tuple[tuple[str, int, str], ...] = (
+    ("added_tokens.json", 34_604, "9715fd2243b6f06a5858b5e32950d2853f73dd5bc201aafcf76f5082a2d8acd1"),
+    ("merges.txt", 493_869, "2df2990a395e35e8dfbc7511e08c12d56018d8d04691e0133e5d63b21e154dc6"),
+    ("normalizer.json", 52_666, "bf1c507dc8724ca9cf9903640dacfb69dae2f00edee4f21ceba106a7392f26dd"),
+    ("preprocessor_config.json", 184_990, "9b5cd03a36fbb8a627c64d98a5b5b126ead95a77720723944487311f0110b666"),
+    ("special_tokens_map.json", 2_194, "e67ae3a0aaa99abcd9f187138e12db1f65c16a14761c50ef10eef2c174a7a691"),
+    ("tokenizer.json", 2_480_466, "27fc476bfe7f17299480be2273fc0608e4d5a99aba2ab5dec5374b4482d1a566"),
+    ("tokenizer_config.json", 282_683, "2a4c4281cf9f51ac6ccc406fdc711a087afe6530f671fa7b80953edc498275ce"),
+    ("vocab.json", 835_550, "8f680bba319e01a653d2e8a5dbc17a9157179e0576e6ce74ce0c06356c6e24f9"),
+)
 
 MODEL_REGISTRY: dict[str, ModelSpec] = {
     "uvr-mdx-voc-ft": ModelSpec(
@@ -269,6 +309,56 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
                 url="https://huggingface.co/oliverguhr/wav2vec2-base-german-cv9/resolve/e3c2cb317c771e7fbbdfbf20be6017b8e65b232d/model.safetensors",
                 sha256="60b775855f21f05e4f270c5e6c9fd6f595b4985b3c6f20d1ea084c1cc46f74b2",
                 size_bytes=377_620_306,
+            ),
+        ),
+    ),
+    "whisper-base": ModelSpec(
+        model_id="whisper-base",
+        filename="whisper-base",
+        stage="transcribe",
+        size_bytes=294_776_748,
+        attribution="OpenAI (openai/whisper-base)",
+        license_note="MIT / Apache-2.0 (SafeTensors weights via Hugging Face)",
+        usage_caveat="Multilingual speech recognition weights downloaded on demand; verify accuracy on singing vocals.",
+        asr=WhisperAsrParams(
+            sample_rate=16_000,
+            repo_id="openai/whisper-base",
+            revision="e37978b90ca9030d5170a5c07aadb050351a65bb",
+            multilingual=True,
+        ),
+        files=_hf_bundle_files(
+            "openai/whisper-base",
+            "e37978b90ca9030d5170a5c07aadb050351a65bb",
+            (
+                ("config.json", 1_983, "a153c53883a6799b6f056b4a8d1a515c9926d03994682ba88a7616618d7da0c1"),
+                ("generation_config.json", 3_807, "444b3f636d2fff89dd9ecf549e2a085b61f7ff0fa0246d4628bac6a3b8cc9ba4"),
+                ("model.safetensors", 290_403_936, "07cadb9f25677c8d50df603e66a98fbd842cce45047139baeb16e6219a1e807b"),
+                *_WHISPER_TOKENIZER_SHARED,
+            ),
+        ),
+    ),
+    "whisper-small": ModelSpec(
+        model_id="whisper-small",
+        filename="whisper-small",
+        stage="transcribe",
+        size_bytes=971_367_937,
+        attribution="OpenAI (openai/whisper-small)",
+        license_note="MIT / Apache-2.0 (SafeTensors weights via Hugging Face)",
+        usage_caveat="Higher-accuracy multilingual speech recognition weights (~971 MB) downloaded on demand.",
+        asr=WhisperAsrParams(
+            sample_rate=16_000,
+            repo_id="openai/whisper-small",
+            revision="973afd24965f72e36ca33b3055d56a652f456b4d",
+            multilingual=True,
+        ),
+        files=_hf_bundle_files(
+            "openai/whisper-small",
+            "973afd24965f72e36ca33b3055d56a652f456b4d",
+            (
+                ("config.json", 1_967, "e6a2b489da1b5aed65a8eb8d1e7466fa867ad5643a8bc138ba708bd56b2875c4"),
+                ("generation_config.json", 3_868, "71565b8ef50d0bf7a1193ed4bbed195b94e70c18894d81bba2f1233dcec3ab53"),
+                ("model.safetensors", 966_995_080, "1d7734884874f1a1513ed9aa760a4f8e97aaa02fd6d93a3a85d27b2ae9ca596b"),
+                *_WHISPER_TOKENIZER_SHARED,
             ),
         ),
     ),

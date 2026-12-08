@@ -65,3 +65,12 @@ Stage 3a supports user-downloaded SafeTensors bundles (no weights bundled in thi
 
 - **English (`wav2vec2-en`):** [`facebook/wav2vec2-base-960h`](https://huggingface.co/facebook/wav2vec2-base-960h) — Apache-2.0 (Meta AI; trained on LibriSpeech CC-BY-4.0).
 - **German (`wav2vec2-de`):** [`oliverguhr/wav2vec2-base-german-cv9`](https://huggingface.co/oliverguhr/wav2vec2-base-german-cv9) — MIT (Oliver Guhr; fine-tuned from Apache-2.0 `wav2vec2-base` on Mozilla Common Voice 9.0 CC0-1.0).
+
+---
+
+## OpenAI Whisper Models
+
+Stage 3b supports user-downloaded SafeTensors bundles (no weights bundled in this repository, SHA-256 verified on download):
+
+- **Multilingual Base (`whisper-base`):** [`openai/whisper-base`](https://huggingface.co/openai/whisper-base) — MIT / Apache-2.0 (OpenAI).
+- **Multilingual Small (`whisper-small`):** [`openai/whisper-small`](https://huggingface.co/openai/whisper-small) — MIT / Apache-2.0 (OpenAI).

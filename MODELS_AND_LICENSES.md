@@ -10,7 +10,7 @@ This repository does **not** bundle or distribute any pretrained neural model we
 | Audio File I/O | `soundfile` + `libsndfile` (dynamically loaded via CFFI) | BSD-3-Clause (`soundfile`) / LGPL-2.1 (`libsndfile`) | Pure audio container I/O; not bundled in repository |
 | Stem Separation & De-Reverb | Direct `onnxruntime` inference on user-downloaded RoFormer / MDX-Net ONNX checkpoints (avoids `diffq` CC-BY-NC-4.0) | MIT (`onnxruntime`) / BSD-3-Clause (`scipy`) | Community checkpoints trained on **MUSDB18 / MUSDB18-HQ** carry **non-commercial / research** dataset restrictions; check each model card before commercial use |
 | Continuous Pitch (F0) | `swift-f0` (bundles a `135 KB` MIT `model.onnx`) | MIT | MIT (`swift-f0` code and bundled ONNX weights) |
-| Speech Recognition (ASR) | Permissive CPU Whisper inference (`ctranslate2` / `transformers` + Whisper weights, avoiding GPL-bundled `av` codec wheels) | MIT / Apache-2.0 | MIT (OpenAI Whisper weights) |
+| Speech Recognition (ASR) | `transformers` `WhisperForConditionalGeneration` + `openai/whisper-base` / `openai/whisper-small` (SafeTensors, avoiding GPL `av` codec wheels) | Apache-2.0 / MIT | MIT / Apache-2.0 (OpenAI Whisper SafeTensors weights) |
 | Forced Alignment (EN / DE) | `facebook/wav2vec2-base-960h` (EN), `oliverguhr/wav2vec2-base-german-cv9` (DE) | Apache-2.0 / MIT | Apache-2.0 (EN) / MIT (DE, trained on Mozilla Common Voice 9.0 CC0-1.0); SafeTensors only |
 | Loudness Normalization | `pyloudnorm` | MIT | Pure DSP, no weights |
 | Vocal Tract Synthesis | `chimera` (Rust crate, deterministic physics) | MIT | No neural weights; embedded formant/physics tables are MIT |
@@ -29,3 +29,10 @@ This repository does **not** bundle or distribute any pretrained neural model we
 |---|---|---|---|---|
 | `wav2vec2-en` | `wav2vec2-base-960h` | `align` | `facebook/wav2vec2-base-960h` (`22aad52d435e`) | Apache-2.0 (`model.safetensors`, trained on LibriSpeech CC-BY-4.0) |
 | `wav2vec2-de` | `wav2vec2-base-german-cv9` | `align` | `oliverguhr/wav2vec2-base-german-cv9` (`e3c2cb317c77`) | MIT (`model.safetensors`, fine-tuned from Apache-2.0 `wav2vec2-base` on Common Voice 9.0 CC0-1.0) |
+
+## Stage 3b Pinned Speech Recognition Checkpoints (`chimera-cover models`)
+
+| Model ID | Bundle Dir | Stage | Upstream Source & Revision | License & Caveats |
+|---|---|---|---|---|
+| `whisper-base` | `whisper-base` | `transcribe` | `openai/whisper-base` (`e37978b90ca9`) | MIT / Apache-2.0 (`model.safetensors`, multilingual EN/DE ASR) |
+| `whisper-small` | `whisper-small` | `transcribe` | `openai/whisper-small` (`973afd24965f`) | MIT / Apache-2.0 (`model.safetensors`, higher-accuracy multilingual EN/DE ASR) |

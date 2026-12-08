@@ -28,6 +28,7 @@ from chimera_cover.ingest import IngestError, MediaInfo, ingest_media, probe_med
 from chimera_cover.ir import DEFAULT_SAMPLE_RATE, SongIR, load_song_ir, save_song_ir
 from chimera_cover.models import (
     DEFAULT_ALIGN_MODELS,
+    DEFAULT_ASR_MODEL,
     DEFAULT_VOCAL_MODEL,
     ModelError,
     default_models_dir,
@@ -39,6 +40,7 @@ from chimera_cover.models import (
 )
 from chimera_cover.render import RenderError, find_renderer, render_request_file, render_song_ir
 from chimera_cover.separate import AudioStats, SeparationError, compute_audio_stats, separate_audio
+from chimera_cover.transcribe import TranscribeError, transcribe_vocals
 from chimera_cover.ui import (
     ProgressBar,
     TerminalUI,
@@ -149,6 +151,35 @@ def build_parser() -> argparse.ArgumentParser:
     align_p.add_argument("--model", default=None, help="Optional registered align model ID (defaults by --lang)")
     align_p.add_argument("--models-dir", type=Path, default=None, help="Override local model cache directory")
     align_p.add_argument("--threads", type=int, default=2, help="PyTorch CPU intra-op threads (1-4)")
+
+    trans_p = sub.add_parser(
+        "transcribe", parents=[common], help="Transcribe EN/DE vocals offline using Whisper"
+    )
+    trans_p.add_argument("input_wav", type=Path, help="Input vocal WAV file (mono or stereo)")
+    trans_p.add_argument("work_dir", type=Path, help="Output directory for transcript.json and lyrics.txt")
+    trans_p.add_argument(
+        "--lang",
+        default="en",
+        choices=("en", "de", "auto"),
+        help="Lyrics language hint (en, de, or auto)",
+    )
+    trans_p.add_argument(
+        "--model",
+        default=DEFAULT_ASR_MODEL,
+        help=f"Registered Whisper ASR model ID (default: {DEFAULT_ASR_MODEL})",
+    )
+    trans_p.add_argument("--models-dir", type=Path, default=None, help="Override local model cache directory")
+    trans_p.add_argument("--threads", type=int, default=2, help="PyTorch CPU intra-op threads (1-4)")
+    trans_p.add_argument(
+        "--align",
+        action="store_true",
+        help="Also run Stage 3a CTC forced alignment after unloading Whisper",
+    )
+    trans_p.add_argument(
+        "--align-model",
+        default=None,
+        help="Optional registered CTC align model ID when --align is set",
+    )
 
     render_ir_p = sub.add_parser(
         "render-ir", parents=[common], help="Render a RenderRequest JSON via chimera-render"
@@ -392,6 +423,19 @@ def _handle_models(args: argparse.Namespace, ui: TerminalUI) -> int:
                 if spec.ctc.repo_id:
                     rev_short = spec.ctc.revision[:12] if spec.ctc.revision else "pinned"
                     detail_rows.append(("Repo", f"{spec.ctc.repo_id} @ {rev_short}"))
+            elif spec.asr is not None:
+                detail_rows.append(("Bundle dir", spec.filename))
+                mode_label = "multilingual" if spec.asr.multilingual else "monolingual"
+                detail_rows.append(
+                    (
+                        "Whisper ASR",
+                        f"{format_hz(spec.asr.sample_rate)}, {mode_label}, "
+                        f"{len(spec.files)} files (SafeTensors)",
+                    )
+                )
+                if spec.asr.repo_id:
+                    rev_short = spec.asr.revision[:12] if spec.asr.revision else "pinned"
+                    detail_rows.append(("Repo", f"{spec.asr.repo_id} @ {rev_short}"))
             else:
                 detail_rows.append(("Artifact", spec.filename))
             detail_rows.extend(
@@ -733,9 +777,18 @@ def _handle_analyze(args: argparse.Namespace, ui: TerminalUI) -> int:
     return 0
 
 
-def _handle_align(args: argparse.Namespace, ui: TerminalUI) -> int:
-    lyrics_text = load_lyrics_file(args.lyrics_file)
-    model_label = args.model or DEFAULT_ALIGN_MODELS[args.lang]
+def _run_align_step(
+    ui: TerminalUI,
+    *,
+    input_wav: Path,
+    lyrics_text: str,
+    work_dir: Path,
+    language: str,
+    model_id: str | None,
+    models_dir: Path | None,
+    threads: int,
+) -> int:
+    model_label = model_id or DEFAULT_ALIGN_MODELS[language]
     active_bar: ProgressBar | None = None
 
     def _close_bar() -> None:
@@ -765,13 +818,13 @@ def _handle_align(args: argparse.Namespace, ui: TerminalUI) -> int:
 
     try:
         alignment, out_json = align_lyrics(
-            args.input_wav,
+            input_wav,
             lyrics_text,
-            args.work_dir,
-            language=args.lang,
-            model_id=args.model,
-            models_dir=args.models_dir,
-            num_threads=args.threads,
+            work_dir,
+            language=language,
+            model_id=model_id,
+            models_dir=models_dir,
+            num_threads=threads,
             on_stage=_on_stage,
             on_progress=_on_progress,
         )
@@ -808,6 +861,125 @@ def _handle_align(args: argparse.Namespace, ui: TerminalUI) -> int:
 
     ui.section("Lyrics Alignment")
     ui.kv_block(rows)
+    return 0
+
+
+def _handle_align(args: argparse.Namespace, ui: TerminalUI) -> int:
+    lyrics_text = load_lyrics_file(args.lyrics_file)
+    return _run_align_step(
+        ui,
+        input_wav=args.input_wav,
+        lyrics_text=lyrics_text,
+        work_dir=args.work_dir,
+        language=args.lang,
+        model_id=args.model,
+        models_dir=args.models_dir,
+        threads=args.threads,
+    )
+
+
+def _handle_transcribe(args: argparse.Namespace, ui: TerminalUI) -> int:
+    active_bar: ProgressBar | None = None
+
+    def _close_bar() -> None:
+        nonlocal active_bar
+        if active_bar is not None:
+            active_bar.finish()
+            active_bar = None
+
+    def _on_stage(stage: str, message: str) -> None:
+        nonlocal active_bar
+        _close_bar()
+        if stage == "transcribe" and not message.startswith("No active"):
+            active_bar = ui.progress(
+                f"Transcribing vocals ({args.model})",
+                unit="chunks",
+                format_rate=lambda done, elapsed: f"{elapsed / done:.2f}s/chunk" if done > 0 else "",
+            )
+            active_bar.__enter__()
+        else:
+            ui.step(message)
+
+    def _on_progress(stage: str, done: int, total: int) -> None:
+        if stage == "transcribe" and active_bar is not None:
+            active_bar.update(float(done), float(total))
+            if total > 0 and done >= total:
+                _close_bar()
+
+    try:
+        res = transcribe_vocals(
+            args.input_wav,
+            args.work_dir,
+            language=args.lang,
+            model_id=args.model,
+            models_dir=args.models_dir,
+            num_threads=args.threads,
+            on_stage=_on_stage,
+            on_progress=_on_progress,
+        )
+        _close_bar()
+    except BaseException:
+        if active_bar is not None:
+            active_bar.__exit__(*sys.exc_info())
+        raise
+
+    tr = res.transcript
+    if ui.quiet:
+        if res.transcript_path is not None:
+            print(f"transcript -> {sanitize_text(res.transcript_path)} ({len(tr.segments)} segments)")
+        if res.lyrics_path is not None:
+            print(f"lyrics -> {sanitize_text(res.lyrics_path)}")
+    else:
+        lang_desc = tr.language
+        if tr.language == "auto" and tr.detected_language:
+            lang_desc = f"auto -> {tr.detected_language}"
+        word_count = len(tr.text.split()) if tr.text else 0
+        preview_raw = " / ".join(s.text for s in tr.segments)
+        preview = preview_raw[:77] + "..." if len(preview_raw) > 80 else preview_raw
+
+        rows: list[tuple[str, object]] = [
+            ("Language", lang_desc),
+            ("Model", tr.model_id),
+            ("Duration", format_duration(tr.duration_sec)),
+            ("Content", f"{len(tr.segments)} segments, {word_count} words"),
+        ]
+        if preview:
+            rows.append(("Preview", preview))
+        if res.transcript_path is not None:
+            tr_size = res.transcript_path.stat().st_size if res.transcript_path.is_file() else 0
+            rows.append(("Transcript", f"{res.transcript_path} ({format_bytes(tr_size)})"))
+        if res.lyrics_path is not None:
+            lyr_size = res.lyrics_path.stat().st_size if res.lyrics_path.is_file() else 0
+            rows.append(("Lyrics TXT", f"{res.lyrics_path} ({format_bytes(lyr_size)})"))
+        if tr.elapsed_sec is not None:
+            rtf = tr.duration_sec / max(tr.elapsed_sec, 1e-6)
+            rows.append(("Elapsed", f"{format_duration(tr.elapsed_sec)} ({rtf:.1f}x realtime)"))
+
+        ui.section("Lyrics Transcript")
+        ui.kv_block(rows)
+
+    if args.align:
+        if args.lang in ("en", "de"):
+            align_lang = args.lang
+        elif tr.detected_language in ("en", "de"):
+            align_lang = tr.detected_language
+        else:
+            raise TranscribeError(
+                "cannot auto-align: detected language is not 'en' or 'de'; pass --lang en|de"
+            )
+        if tr.text.strip():
+            return _run_align_step(
+                ui,
+                input_wav=args.input_wav,
+                lyrics_text=tr.to_lyrics_text(),
+                work_dir=args.work_dir,
+                language=align_lang,
+                model_id=args.align_model,
+                models_dir=args.models_dir,
+                threads=args.threads,
+            )
+        ui.step("No transcribed lyrics to align; skipping alignment")
+
     return 0
 
 
@@ -947,6 +1119,8 @@ def main(argv: list[str] | None = None) -> int:
             return _handle_analyze(args, ui)
         if args.command == "align":
             return _handle_align(args, ui)
+        if args.command == "transcribe":
+            return _handle_transcribe(args, ui)
         if args.command == "render-ir":
             return _handle_render_ir(args, ui)
         if args.command == "render-song":
@@ -957,6 +1131,7 @@ def main(argv: list[str] | None = None) -> int:
         SeparationError,
         AnalysisError,
         AlignmentError,
+        TranscribeError,
         RenderError,
         ValueError,
         FileNotFoundError,

@@ -59,9 +59,9 @@ class _FakeOpener:
 
 def test_manifest_specs_are_valid() -> None:
     specs = list_models()
-    assert len(specs) >= 5
+    assert len(specs) >= 7
     for spec in specs:
-        assert spec.stage in ("separate", "dereverb", "align")
+        assert spec.stage in ("separate", "dereverb", "align", "transcribe")
         assert spec.total_size_bytes > 0
         assert len(spec.manifest_sha256) == 64
         int(spec.manifest_sha256, 16)
@@ -91,6 +91,11 @@ def test_manifest_specs_are_valid() -> None:
             assert spec.ctc.sample_rate == 16_000
             names = {mf.filename for mf in files}
             assert {"config.json", "vocab.json", "model.safetensors"}.issubset(names)
+        if spec.asr is not None:
+            assert spec.is_bundle
+            assert spec.asr.sample_rate == 16_000
+            names = {mf.filename for mf in files}
+            assert {"config.json", "generation_config.json", "preprocessor_config.json", "vocab.json", "model.safetensors"}.issubset(names)
 
 
 @pytest.mark.parametrize(
@@ -377,6 +382,8 @@ def test_cli_models_list_and_verify(tmp_path: Path, capsys: pytest.CaptureFixtur
     assert "foxjoy-reverb-hq" in out
     assert "wav2vec2-en" in out
     assert "wav2vec2-de" in out
+    assert "whisper-base" in out
+    assert "whisper-small" in out
 
     assert cli_main(["models", "verify", "--models-dir", str(cache_dir)]) == 0
     assert "no models installed" in capsys.readouterr().out
