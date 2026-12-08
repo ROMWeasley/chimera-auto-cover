@@ -2,7 +2,7 @@
 
 Converts an audio or video file into a singing cover synthesized by the [CHIMERA](https://github.com/jamesondh/chimera-vocal-synth) physical vocal-tract model, keeping the original instrumental track.
 
-Work in progress: media ingest, stem separation, pitch/expression tracking, offline ASR & forced alignment (`EN`/`DE`), EN/DE grapheme-to-phoneme conversion, and Rust `chimera-render` synthesis are implemented; the lyric-to-`SongIR` timeline planner and post-DSP mix/remux CLI are next.
+Work in progress: media ingest, stem separation, pitch/expression tracking, offline ASR & forced alignment (`EN`/`DE`), EN/DE grapheme-to-phoneme conversion, the `SongIR` timeline planner (`plan`), and Rust `chimera-render` synthesis are implemented; the post-DSP mix/remux CLI and local Web UI are next.
 
 ## Pipeline
 
@@ -10,7 +10,7 @@ Work in progress: media ingest, stem separation, pitch/expression tracking, offl
 2. **Separate:** Isolate vocals and instrumental backing track offline with MDX-Net ONNX models (`models.py`, `separate.py`).
 3. **Analyze:** Extract 100 Hz continuous pitch (`F0`), breath/expression controls, and note segments with `swift-f0` (`analyze.py`).
 4. **Transcribe & Align:** Transcribe English/German vocals offline with Whisper and force-align lyrics word-by-word with Wav2Vec2 CTC (`transcribe.py`, `align.py`).
-5. **Phonetics & Plan (`SongIR`):** Convert English/German lyrics to CHIMERA-calibrated IPA syllables (`phonetics.py`, `g2p_en.py`, `g2p_de.py`) and assemble `SongIR` (`ir.py`; timeline planner CLI in progress).
+5. **Phonetics & Plan (`SongIR`):** Convert English/German lyrics to CHIMERA-calibrated IPA syllables (`phonetics.py`, `g2p_en.py`, `g2p_de.py`) and assemble `SongIR` (`plan.py`, `ir.py`).
 6. **Synthesize & Remux:** Render dry vocals (and optional `.tele` vocal-tract telemetry) with the Rust `chimera-render` binary (`render.py`, `crates/chimera-render/`), then apply post-DSP mixing and video remux (post-DSP mixer in progress).
 
 ## Project Layout
@@ -22,6 +22,7 @@ Work in progress: media ingest, stem separation, pitch/expression tracking, offl
 | Pitch & Expression | `src/chimera_cover/analyze.py` | Streamed `swift-f0` continuous 100 Hz F0, breath/pressure curves, and note segmentation |
 | ASR & Alignment | `src/chimera_cover/transcribe.py`, `align.py` | Offline CPU Whisper transcription and Wav2Vec2 CTC Viterbi forced alignment (`EN`/`DE`) |
 | G2P & IPA | `src/chimera_cover/phonetics.py`, `g2p_en.py`, `g2p_de.py` | CHIMERA IPA normalizer, pinned BSD-2-Clause `cmudict.dict` + MIT EN/DE G2P and syllabifiers |
+| Timeline Planner | `src/chimera_cover/plan.py` | Phrase grouping, syllable timing weights, pitch sampling, and `SongIR` v1 builder |
 | SongIR & Renderer | `src/chimera_cover/ir.py`, `render.py`, `crates/chimera-render/` | Versioned `SongIR` v1 schema and deterministic Rust `chimera` synthesis + `.tele` export |
 | CLI | `src/chimera_cover/cli.py`, `ui.py`, `_proc.py` | Subcommand routing, live progress bars, and sanitized terminal metadata cards |
 
@@ -53,7 +54,8 @@ uv run chimera-cover transcribe ./work/vocals.wav ./work --lang en
 uv run chimera-cover models download wav2vec2-en
 uv run chimera-cover align ./work/vocals.wav ./work/lyrics.txt ./work --lang en
 uv run chimera-cover models download cmudict-en
-uv run chimera-cover render-song ./work/vocalise_ir.json ./work/vocalise_dry.wav
+uv run chimera-cover plan ./work/vocal_analysis.json ./work/alignment.json ./work
+uv run chimera-cover render-song ./work/song_ir.json ./work/chimera_dry.wav
 ```
 
 Pass `-q`/`--quiet` or `--no-color` (before or after any subcommand) for minimal output or plain-text logs.

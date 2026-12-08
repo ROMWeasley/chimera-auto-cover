@@ -1,0 +1,460 @@
+"""Tests for SongIR timeline planning, phrase grouping, pitch shifting, and CLI rendering."""
+
+from __future__ import annotations
+
+import math
+import struct
+from pathlib import Path
+
+import numpy as np
+import pytest
+import soundfile as sf
+
+from chimera_cover.align import AlignedWord, LyricsAlignment, save_alignment
+from chimera_cover.analyze import DetectedNote, VocalAnalysis, hz_to_midi, save_vocal_analysis
+from chimera_cover.cli import main as cli_main
+from chimera_cover.ir import BodyMix, FrameTracks, Segment, Syllable, load_song_ir
+from chimera_cover.phonetics import validate_chimera_syllable
+from chimera_cover.plan import (
+    PlanConfig,
+    PlanError,
+    build_song_ir,
+    group_words_into_phrases,
+    resolve_voice_body,
+    sample_span_midi,
+    shift_frame_tracks,
+    syllable_duration_weights,
+)
+
+
+def _synthetic_analysis(
+    *,
+    duration_sec: float = 3.0,
+    f0_hz: list[float] | None = None,
+    pressure_cmh2o: list[float] | None = None,
+    rms_dbfs: list[float] | None = None,
+    notes: list[DetectedNote] | None = None,
+    suggested_body: BodyMix | None = None,
+) -> VocalAnalysis:
+    n_frames = round(duration_sec * 100)
+    if f0_hz is None:
+        f0_hz = [
+            261.63 * (2.0 ** ((14.0 * math.sin(2.0 * math.pi * 5.5 * (i * 0.01))) / 1200.0))
+            for i in range(n_frames)
+        ]
+    if pressure_cmh2o is None:
+        pressure_cmh2o = [9.2] * n_frames
+
+    analysis = VocalAnalysis(
+        source_path="synthetic_vocals.wav",
+        duration_sec=duration_sec,
+        sample_rate=48_000,
+        hop_samples=480,
+        voiced_ratio=0.85,
+        f0_min_hz=240.0,
+        f0_max_hz=350.0,
+        f0_median_hz=261.63,
+        vibrato_rate_hz=5.5,
+        suggested_body=suggested_body or BodyMix(female=0.4, child=0.0),
+        notes=notes or [],
+        frames=FrameTracks(
+            hop_samples=480,
+            f0_hz=f0_hz,
+            pressure_cmh2o=pressure_cmh2o,
+            tension=[0.55] * n_frames,
+            brightness=[0.28] * n_frames,
+            breathiness=[0.14] * n_frames,
+        ),
+        rms_dbfs=rms_dbfs or [],
+    )
+    analysis.validate()
+    return analysis
+
+
+def _word(
+    text: str,
+    start_sec: float,
+    end_sec: float,
+    *,
+    line_index: int = 0,
+) -> AlignedWord:
+    return AlignedWord(
+        text=text,
+        normalized=text.lower(),
+        start_sec=start_sec,
+        end_sec=end_sec,
+        confidence=0.95,
+        line_index=line_index,
+    )
+
+
+def test_resolve_voice_body_and_presets() -> None:
+    suggested = BodyMix(female=0.42, child=0.0)
+    assert resolve_voice_body(suggested, preset="auto") == suggested
+    assert resolve_voice_body(suggested, preset="low") == BodyMix(female=0.0, child=0.0)
+    assert resolve_voice_body(suggested, preset="mid") == BodyMix(female=0.5, child=0.0)
+    assert resolve_voice_body(suggested, preset="high") == BodyMix(female=1.0, child=0.0)
+    assert resolve_voice_body(suggested, preset="treble") == BodyMix(female=0.3, child=0.7)
+    assert resolve_voice_body(suggested, preset="low", female=0.8, child=0.1) == BodyMix(
+        female=0.8, child=0.1
+    )
+
+    with pytest.raises(ValueError, match="unknown voice preset"):
+        resolve_voice_body(suggested, preset="soprano")
+    with pytest.raises(ValueError):
+        resolve_voice_body(suggested, female=1.5)
+
+
+def test_group_words_into_phrases() -> None:
+    n_frames = 500
+    f0 = [261.63] * n_frames
+    pressure = [9.0] * n_frames
+    rms = [-25.0] * n_frames
+    # Pressure silence dip across [1.80s, 2.00s] (0.20 s >= 0.18 s).
+    for idx in range(180, 200):
+        pressure[idx] = 0.0
+    # Unvoiced low-RMS dip across [2.40s, 2.60s] while pressure release tail stays > 2.0.
+    for idx in range(240, 260):
+        f0[idx] = 0.0
+        rms[idx] = -58.0
+        pressure[idx] = 3.5
+    analysis = _synthetic_analysis(duration_sec=5.0, f0_hz=f0, pressure_cmh2o=pressure, rms_dbfs=rms)
+
+    words = [
+        _word("hello", 0.20, 0.55, line_index=0),
+        _word("world", 0.67, 1.00, line_index=0),  # 0.12 s gap -> kept legato (no exhale collision)
+        _word("short", 1.12, 1.35, line_index=1),  # line break 0.12 s < 0.18 s -> kept together
+        _word("bright", 1.55, 1.80, line_index=2),  # line break + gap 0.20 s >= 0.18 s -> split
+        _word("moon", 2.00, 2.40, line_index=2),  # silent pressure dip 0.20 s >= 0.18 s -> split
+        _word("quiet", 2.60, 2.90, line_index=2),  # unvoiced low-RMS dip 0.20 s >= 0.18 s -> split
+        _word("shine", 3.30, 3.65, line_index=2),  # long gap 0.40 s > 0.25 s -> split
+    ]
+
+    groups = group_words_into_phrases(words, analysis)
+    assert [[w.text for w in g] for g in groups] == [
+        ["hello", "world", "short"],
+        ["bright"],
+        ["moon"],
+        ["quiet"],
+        ["shine"],
+    ]
+    assert group_words_into_phrases([], analysis) == []
+
+
+def test_syllable_weights_and_zero_phrase_drift() -> None:
+    syl_stressed = Syllable(
+        text="mu",
+        onset=[Segment(ipa="m")],
+        nucleus=Segment(ipa="u", stress=1),
+        coda=[],
+    )
+    syl_reduced = Syllable(
+        text="ter",
+        onset=[Segment(ipa="t")],
+        nucleus=Segment(ipa="ə", stress=0),
+        coda=[Segment(ipa="ɹ")],
+    )
+    syl_unstressed = Syllable(
+        text="to",
+        onset=[Segment(ipa="t")],
+        nucleus=Segment(ipa="o", stress=0),
+        coda=[],
+    )
+    weights = syllable_duration_weights([syl_stressed, syl_unstressed, syl_reduced], is_phrase_final=False)
+    assert weights[0] > weights[1] > weights[2]
+
+    weights_final = syllable_duration_weights([syl_stressed, syl_reduced], is_phrase_final=True)
+    weights_mid = syllable_duration_weights([syl_stressed, syl_reduced], is_phrase_final=False)
+    assert weights_final[-1] == pytest.approx(weights_mid[-1] * 1.25)
+
+    # Multi-word phrase with irregular word start times must keep zero cumulative drift.
+    analysis = _synthetic_analysis(duration_sec=3.0)
+    words = [
+        _word("shadow", 0.20, 0.55),
+        _word("music", 0.59, 0.96),
+        _word("wonder", 1.03, 1.48),
+        _word("light", 1.51, 1.97),
+    ]
+    alignment = LyricsAlignment(
+        source_path="synthetic_vocals.wav",
+        language="en",
+        model_id="wav2vec2-en",
+        duration_sec=3.0,
+        words=words,
+        mean_confidence=0.95,
+    )
+    res = build_song_ir(analysis, alignment)
+    assert res.phrase_count == 1
+    phrase = res.song_ir.phrases[0]
+
+    elapsed = 0.0
+    note_idx = 0
+    for word in words:
+        assert abs((phrase.t0_sec + elapsed) - word.start_sec) < 1e-3
+        while note_idx < len(phrase.notes):
+            note = phrase.notes[note_idx]
+            elapsed += note.beats
+            note_idx += 1
+            if note.syl.word_end:
+                break
+
+
+def test_sample_span_midi_and_pitch_shift() -> None:
+    n_frames = 200
+    f0 = [0.0] * n_frames
+    # Voiced span over [0.20s, 0.60s] at A4 (440 Hz -> MIDI 69).
+    for idx in range(20, 60):
+        f0[idx] = 440.0
+
+    analysis = _synthetic_analysis(
+        duration_sec=2.0,
+        f0_hz=f0,
+        notes=[DetectedNote(start_sec=0.80, end_sec=1.20, pitch_hz=261.63, midi=60.0)],
+    )
+    assert sample_span_midi(analysis, 0.20, 0.60) == pytest.approx(69.0, abs=0.05)
+    # Unvoiced span overlapping DetectedNote falls back to the note's MIDI.
+    assert sample_span_midi(analysis, 0.85, 1.15) == pytest.approx(60.0, abs=0.05)
+    # Unvoiced span with no overlapping note falls back to f0_median_hz (~261.63 Hz = MIDI 60).
+    assert sample_span_midi(analysis, 1.40, 1.70) == pytest.approx(hz_to_midi(261.63), abs=0.05)
+
+    shifted_up = shift_frame_tracks(analysis.frames, 12.0)
+    assert shifted_up.f0_hz is not None
+    assert shifted_up.f0_hz[0] == 0.0
+    assert shifted_up.f0_hz[30] == pytest.approx(880.0, abs=0.05)
+    # Zero-shift normalizes any negative F0 entries to 0.0 while keeping positive values exact.
+    neg_frames = FrameTracks(hop_samples=480, f0_hz=[-5.0, 0.0, 261.637])
+    zero_shifted = shift_frame_tracks(neg_frames, 0.0)
+    assert zero_shifted.f0_hz == [0.0, 0.0, 261.637]
+    # Input frames remain unmutated.
+    assert analysis.frames.f0_hz is not None
+    assert analysis.frames.f0_hz[30] == 440.0
+
+    alignment = LyricsAlignment(
+        source_path="synthetic_vocals.wav",
+        language="en",
+        model_id="wav2vec2-en",
+        duration_sec=2.0,
+        words=[_word("hello", 0.20, 0.60)],
+        mean_confidence=0.95,
+    )
+    res = build_song_ir(analysis, alignment, config=PlanConfig(semitones=-5.0))
+    assert res.song_ir.phrases[0].notes[0].midi == pytest.approx(64.0, abs=0.05)
+    assert res.song_ir.frames is not None and res.song_ir.frames.f0_hz is not None
+    assert res.song_ir.frames.f0_hz[30] == pytest.approx(440.0 * (2.0 ** (-5.0 / 12.0)), abs=0.1)
+
+
+def test_build_song_ir_english_and_german(tmp_path: Path) -> None:
+    dict_path = tmp_path / "cmudict.dict"
+    dict_path.write_text(
+        "HELLO HH AH0 L OW1\nWORLD W ER1 L D\n",
+        encoding="utf-8",
+    )
+
+    notes = [
+        DetectedNote(start_sec=0.20, end_sec=0.65, pitch_hz=293.66, midi=62.0),
+        DetectedNote(start_sec=0.70, end_sec=1.15, pitch_hz=329.63, midi=64.0),
+        DetectedNote(start_sec=1.20, end_sec=1.65, pitch_hz=349.23, midi=65.0),
+        DetectedNote(start_sec=1.70, end_sec=2.15, pitch_hz=392.00, midi=67.0),
+    ]
+    analysis = _synthetic_analysis(duration_sec=3.0, notes=notes)
+
+    en_align = LyricsAlignment(
+        source_path="synthetic_vocals.wav",
+        language="en",
+        model_id="wav2vec2-en",
+        duration_sec=3.0,
+        words=[
+            _word("hello", 0.20, 0.65),
+            _word("world", 0.70, 1.15),
+            _word("shadow", 1.70, 2.30),
+        ],
+        mean_confidence=0.92,
+    )
+    en_res = build_song_ir(analysis, en_align, dict_path=dict_path)
+    assert en_res.used_lexicon is True
+    assert en_res.phrase_count == 2
+    assert en_res.word_count == 3
+    assert en_res.song_ir.bpm == pytest.approx(120.0, abs=1.0)
+    assert en_res.song_ir.downbeat_sec == pytest.approx(0.20, abs=1e-4)
+    assert [w.text for w in en_res.song_ir.words] == ["hello", "world", "shadow"]
+    for phrase in en_res.song_ir.phrases:
+        assert phrase.notes[-1].syl.phrase_end is True
+        assert all(not n.syl.phrase_end for n in phrase.notes[:-1])
+        for n in phrase.notes:
+            validate_chimera_syllable(n.syl)
+
+    # German words (`Glück`, `schön`, `hier`, `Stein`, `Wasser`).
+    de_align = LyricsAlignment(
+        source_path="synthetic_vocals.wav",
+        language="de",
+        model_id="wav2vec2-de",
+        duration_sec=3.0,
+        words=[
+            _word("Glück", 0.20, 0.60),
+            _word("schön", 0.65, 1.05),
+            _word("hier", 1.50, 1.90),
+            _word("Stein", 1.95, 2.35),
+            _word("Wasser", 2.40, 2.85),
+        ],
+        mean_confidence=0.94,
+    )
+    de_res = build_song_ir(analysis, de_align)
+    assert de_res.used_lexicon is False
+    assert de_res.song_ir.language == "de"
+    assert de_res.phrase_count == 2
+    for phrase in de_res.song_ir.phrases:
+        for n in phrase.notes:
+            validate_chimera_syllable(n.syl)
+
+    # Empty alignment yields a valid empty-phrase SongIR.
+    empty_align = LyricsAlignment(
+        source_path="synthetic_vocals.wav",
+        language="en",
+        model_id="wav2vec2-en",
+        duration_sec=3.0,
+        words=[],
+        mean_confidence=0.0,
+    )
+    empty_res = build_song_ir(analysis, empty_align)
+    assert empty_res.phrase_count == 0
+    assert empty_res.syllable_count == 0
+
+    # Duration mismatch above tolerance raises PlanError.
+    bad_align = LyricsAlignment(
+        source_path="synthetic_vocals.wav",
+        language="en",
+        model_id="wav2vec2-en",
+        duration_sec=10.0,
+        words=[],
+        mean_confidence=0.0,
+    )
+    with pytest.raises(PlanError, match="duration mismatch"):
+        build_song_ir(analysis, bad_align)
+
+    # Punctuation-only tokens skipped by G2P stay excluded from word_spans/word_count,
+    # and tiny slots with phrase_gap_sec=0.0 never cause adjacent phrases to overlap.
+    edge_align = LyricsAlignment(
+        source_path="synthetic_vocals.wav",
+        language="en",
+        model_id="wav2vec2-en",
+        duration_sec=3.0,
+        words=[
+            _word("...", 0.10, 0.15),
+            _word("go", 0.20, 0.205),
+            _word("now", 0.21, 0.60),
+        ],
+        mean_confidence=0.9,
+    )
+    edge_res = build_song_ir(analysis, edge_align, config=PlanConfig(phrase_gap_sec=0.0))
+    assert edge_res.word_count == 2
+    assert [w.text for w in edge_res.song_ir.words] == ["go", "now"]
+    assert edge_res.phrase_count == 2
+    p0, p1 = edge_res.song_ir.phrases
+    p0_end = p0.t0_sec + sum(n.beats for n in p0.notes)
+    assert p1.t0_sec >= p0_end - 1e-4
+
+
+@pytest.mark.parametrize(
+    ("lang", "words"),
+    [
+        ("en", [("hello", 0.15, 0.70), ("world", 0.75, 1.35)]),
+        ("de", [("Glück", 0.15, 0.65), ("schön", 0.70, 1.25), ("Stein", 1.30, 1.85)]),
+    ],
+)
+def test_cli_plan_and_render_song_integration(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    lang: str,
+    words: list[tuple[str, float, float]],
+) -> None:
+    work_dir = tmp_path / f"work_{lang}"
+    work_dir.mkdir()
+    analysis = _synthetic_analysis(duration_sec=2.2)
+    alignment = LyricsAlignment(
+        source_path="synthetic_vocals.wav",
+        language=lang,
+        model_id=f"wav2vec2-{lang}",
+        duration_sec=2.2,
+        words=[_word(text, start, end) for text, start, end in words],
+        mean_confidence=0.93,
+    )
+    analysis_path = save_vocal_analysis(analysis, work_dir / "vocal_analysis.json")
+    alignment_path = save_alignment(alignment, work_dir / "alignment.json")
+
+    rc = cli_main(
+        [
+            "plan",
+            str(analysis_path),
+            str(alignment_path),
+            str(work_dir),
+            "--voice",
+            "mid",
+            "--models-dir",
+            str(tmp_path / "no_models"),
+        ]
+    )
+    assert rc == 0
+    out_text = capsys.readouterr().out
+    assert "Plan Output" in out_text
+
+    song_ir_path = work_dir / "song_ir.json"
+    assert song_ir_path.is_file()
+    loaded = load_song_ir(song_ir_path)
+    assert loaded.language == lang
+    assert loaded.voice.body == BodyMix(female=0.5, child=0.0)
+
+    # Render with chimera-render and verify 48 kHz audio + CHTL v1 telemetry.
+    out_wav = work_dir / "chimera_dry.wav"
+    out_tele = work_dir / "chimera.tele"
+    rc_render = cli_main(
+        [
+            "render-song",
+            str(song_ir_path),
+            str(out_wav),
+            "--tele",
+            str(out_tele),
+            "--quiet",
+        ]
+    )
+    assert rc_render == 0
+
+    samples, sr = sf.read(out_wav, dtype="float32")
+    expected_samples = round(loaded.duration_sec * sr)
+    assert sr == 48_000
+    assert len(samples) == expected_samples
+    assert np.all(np.isfinite(samples))
+    rms = float(np.sqrt(np.mean(samples.astype(np.float64) ** 2)))
+    assert rms > 0.005
+
+    tele = out_tele.read_bytes()
+    assert tele[:4] == b"CHTL"
+    frames, frame_len = struct.unpack("<II", tele[16:24])
+    assert frames == 1 + expected_samples // 768
+    assert len(tele) == 48 + 4 * frames * frame_len
+
+    # Verify --quiet plan output and failure exit code on invalid input.
+    rc_quiet = cli_main(
+        [
+            "plan",
+            str(analysis_path),
+            str(alignment_path),
+            str(work_dir),
+            "--quiet",
+            "--models-dir",
+            str(tmp_path / "no_models"),
+        ]
+    )
+    assert rc_quiet == 0
+    assert "song_ir ->" in capsys.readouterr().out
+
+    rc_bad = cli_main(
+        [
+            "plan",
+            str(analysis_path),
+            str(alignment_path),
+            str(work_dir),
+            "--semitones",
+            "40",
+        ]
+    )
+    assert rc_bad == 1

@@ -38,6 +38,15 @@ from chimera_cover.models import (
     model_local_status,
     verify_model,
 )
+from chimera_cover.phonetics import PhoneticsError
+from chimera_cover.plan import (
+    DEFAULT_EPILARYNX,
+    DEFAULT_PHRASE_GAP_SEC,
+    VOICE_PRESETS,
+    PlanConfig,
+    PlanError,
+    plan_song_ir_files,
+)
 from chimera_cover.render import RenderError, find_renderer, render_request_file, render_song_ir
 from chimera_cover.separate import AudioStats, SeparationError, compute_audio_stats, separate_audio
 from chimera_cover.transcribe import TranscribeError, transcribe_vocals
@@ -179,6 +188,46 @@ def build_parser() -> argparse.ArgumentParser:
         "--align-model",
         default=None,
         help="Optional registered CTC align model ID when --align is set",
+    )
+
+    # Timeline planner combining vocal analysis, forced alignment, and EN/DE G2P.
+    plan_p = sub.add_parser(
+        "plan", parents=[common], help="Build SongIR v1 JSON from vocal analysis and aligned lyrics"
+    )
+    plan_p.add_argument("analysis_json", type=Path, help="Path to vocal_analysis.json")
+    plan_p.add_argument("alignment_json", type=Path, help="Path to alignment.json")
+    plan_p.add_argument("work_dir", type=Path, help="Output directory for song_ir.json")
+    plan_p.add_argument("--out", type=Path, default=None, help="Override output SongIR JSON path")
+    plan_p.add_argument("--lang", choices=("en", "de"), default=None, help="Override lyrics language (en or de)")
+    plan_p.add_argument(
+        "--voice",
+        choices=("auto", *VOICE_PRESETS.keys()),
+        default="auto",
+        help="Neutral anatomical voice preset (default: auto from vocal analysis)",
+    )
+    plan_p.add_argument("--female", type=float, default=None, help="Override BodyMix female weight in [0.0, 1.0]")
+    plan_p.add_argument("--child", type=float, default=None, help="Override BodyMix child weight in [0.0, 1.0]")
+    plan_p.add_argument(
+        "--epilarynx",
+        type=float,
+        default=DEFAULT_EPILARYNX,
+        help=f"Epilarynx singer's formant constriction in [0.0, 1.0] (default: {DEFAULT_EPILARYNX})",
+    )
+    plan_p.add_argument("--semitones", type=float, default=0.0, help="Pitch transposition in semitones [-24, 24]")
+    plan_p.add_argument("--bpm", type=float, default=None, help="Override estimated tempo (BPM)")
+    plan_p.add_argument("--downbeat", type=float, default=None, help="Override downbeat timestamp (sec)")
+    plan_p.add_argument(
+        "--phrase-gap",
+        type=float,
+        default=DEFAULT_PHRASE_GAP_SEC,
+        help=f"Minimum inter-word gap (sec) that starts a new phrase (default: {DEFAULT_PHRASE_GAP_SEC})",
+    )
+    plan_p.add_argument("--models-dir", type=Path, default=None, help="Override local model cache directory")
+    plan_p.add_argument("--dict", type=Path, default=None, help="Optional local cmudict.dict path for English")
+    plan_p.add_argument(
+        "--require-dict",
+        action="store_true",
+        help="Fail instead of falling back to MIT rules if cmudict-en is not installed",
     )
 
     render_ir_p = sub.add_parser(
@@ -995,6 +1044,60 @@ def _handle_transcribe(args: argparse.Namespace, ui: TerminalUI) -> int:
     return 0
 
 
+def _handle_plan(args: argparse.Namespace, ui: TerminalUI) -> int:
+    # Assemble SongIR from vocal analysis, aligned words, and EN/DE G2P syllables.
+    config = PlanConfig(
+        language=args.lang,
+        voice_preset=args.voice,
+        female=args.female,
+        child=args.child,
+        epilarynx=args.epilarynx,
+        semitones=args.semitones,
+        bpm=args.bpm,
+        downbeat_sec=args.downbeat,
+        phrase_gap_sec=args.phrase_gap,
+        require_dict=bool(args.require_dict),
+    )
+    res = plan_song_ir_files(
+        args.analysis_json,
+        args.alignment_json,
+        args.work_dir,
+        output_path=args.out,
+        config=config,
+        models_dir=args.models_dir,
+        dict_path=args.dict,
+    )
+
+    if ui.quiet:
+        if res.song_ir_path is not None:
+            print(
+                f"song_ir -> {sanitize_text(res.song_ir_path)} "
+                f"({res.phrase_count} phrases, {res.syllable_count} syllables)"
+            )
+        return 0
+
+    _print_song_ir_summary(ui, res.song_ir)
+    if res.song_ir.language == "de":
+        g2p_source = "Hochdeutsch rules"
+    elif res.used_lexicon:
+        g2p_source = "cmudict-en"
+    else:
+        g2p_source = "MIT rules (OOV fallback)"
+
+    rows: list[tuple[str, object]] = [("G2P source", g2p_source)]
+    if abs(args.semitones) > 1e-9:
+        rows.append(("Pitch shift", f"{args.semitones:+.1f} semitones"))
+    if res.song_ir_path is not None:
+        json_size = res.song_ir_path.stat().st_size if res.song_ir_path.is_file() else 0
+        rows.append(("SongIR JSON", f"{res.song_ir_path} ({format_bytes(json_size)})"))
+    if res.elapsed_sec is not None:
+        rows.append(("Elapsed", format_duration(res.elapsed_sec)))
+
+    ui.section("Plan Output")
+    ui.kv_block(rows)
+    return 0
+
+
 def _print_render_output(
     ui: TerminalUI,
     *,
@@ -1133,6 +1236,8 @@ def main(argv: list[str] | None = None) -> int:
             return _handle_align(args, ui)
         if args.command == "transcribe":
             return _handle_transcribe(args, ui)
+        if args.command == "plan":
+            return _handle_plan(args, ui)
         if args.command == "render-ir":
             return _handle_render_ir(args, ui)
         if args.command == "render-song":
@@ -1144,6 +1249,8 @@ def main(argv: list[str] | None = None) -> int:
         AnalysisError,
         AlignmentError,
         TranscribeError,
+        PhoneticsError,
+        PlanError,
         RenderError,
         ValueError,
         FileNotFoundError,
