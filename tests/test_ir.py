@@ -98,6 +98,7 @@ def test_song_ir_json_roundtrip(tmp_path: Path) -> None:
     assert loaded == ir
     req = loaded.to_render_request()
     assert req["sampleRate"] == 48_000
+    assert VoiceConfig().f0_glide == pytest.approx(0.015)
     assert req["voice"]["body"] == {"female": 0.6, "child": 0.0}
     assert req["frames"]["hopSamples"] == 480
     assert len(req["phrases"]) == 2
@@ -169,3 +170,29 @@ def test_cli_render_song(tmp_path: Path) -> None:
     info = sf.info(out_wav)
     assert info.samplerate == 48_000
     assert info.subtype == "FLOAT"
+
+
+def test_render_song_ir_preserves_pre_onset_consonant_airflow(tmp_path: Path) -> None:
+    n_frames = 100
+    pressure = [0.0] * 45 + [8.5] * (n_frames - 45)
+    ir = SongIR(
+        duration_sec=1.0,
+        sample_rate=48_000,
+        language="en",
+        voice=VoiceConfig(),
+        phrases=[
+            Phrase(
+                t0_sec=0.45,
+                notes=[SungNote(midi=57.0, beats=0.45, syl=_syl("stɑ", ["s", "t"], "ɑ", [], word_end=True, phrase_end=True))],
+            )
+        ],
+        words=[WordSpan(text="sta", start_sec=0.45, end_sec=0.90)],
+        frames=FrameTracks(hop_samples=480, f0_hz=[220.0] * n_frames, pressure_cmh2o=pressure),
+    )
+    out_wav = tmp_path / "onset_airflow.wav"
+    render_song_ir(ir, out_wav)
+    samples, sr = sf.read(out_wav, dtype="float32")
+    assert sr == 48_000
+    pre_onset = samples[14_400:21_120]
+    rms = float(np.sqrt(np.mean(pre_onset.astype(np.float64) ** 2)))
+    assert rms > 0.002

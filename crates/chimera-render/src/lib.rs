@@ -1,22 +1,29 @@
 //! Renderer bridging `RenderRequest` JSON to the `chimera` voice engine.
 
-use chimera::anatomy::human::{ArticKey, ArticPatch, BodyMix, N_ARTIC};
-use chimera::control::score::ControlKey;
-use chimera::phonetics::sing::{SongOptions, SungNote, plan_song};
-use chimera::voice::human_voice::{
-    HumanVoice, SCOPE_POINTS, SourcePatch, VoiceTelemetry, oversample_for,
-};
+mod schedule;
+mod telemetry;
+mod wav;
+
+use chimera::anatomy::human::{ArticKey, ArticPatch, BodyMix};
+use chimera::phonetics::sing::SungNote;
+use chimera::voice::human_voice::{HumanVoice, SourcePatch, oversample_for};
+use schedule::{PhraseScheduler, body_default_f0, midi_to_hz, resolve_continuous_f0};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use telemetry::TelemetryWriter;
+
+pub use wav::{encode_wav, write_wav};
 
 pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;
 pub const MIN_SAMPLE_RATE: u32 = 8_000;
 pub const MAX_SAMPLE_RATE: u32 = 192_000;
 pub const MAX_DURATION_SEC: f64 = 3_600.0;
 pub const DEFAULT_FRAME_HOP: usize = 480;
+pub const DEFAULT_F0_GLIDE_SEC: f64 = 0.015;
 pub const TELE_HOP: usize = 768;
 pub const TELE_SCOPE: usize = 32;
 pub const TELE_VERSION: u32 = 1;
+
+const MIN_ACTIVE_PHRASE_PRESSURE_CMH2O: f64 = 6.5;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -59,7 +66,7 @@ impl Default for VoiceConfig {
             roughness: 0.1,
             fry: 0.0,
             vibrato_rate: 6.0,
-            f0_glide: 0.003,
+            f0_glide: DEFAULT_F0_GLIDE_SEC,
         }
     }
 }
@@ -99,104 +106,6 @@ fn default_frame_hop() -> usize {
     DEFAULT_FRAME_HOP
 }
 
-/// Records `CHTL` v1 vocal-tract telemetry snapshots at a fixed sample hop.
-struct TelemetryWriter {
-    sample_rate: u32,
-    snapshot: VoiceTelemetry,
-    samples_f32: Vec<f32>,
-    frame_count: u32,
-    n_ph: usize,
-    n_or: usize,
-}
-
-impl TelemetryWriter {
-    fn start(voice: &mut HumanVoice, sample_rate: u32) -> Self {
-        let mut writer = Self {
-            sample_rate,
-            snapshot: VoiceTelemetry::default(),
-            samples_f32: Vec::new(),
-            frame_count: 0,
-            n_ph: 0,
-            n_or: 0,
-        };
-        voice.telemetry(&mut writer.snapshot);
-        writer.n_ph = writer.snapshot.ph_areas.len();
-        writer.n_or = writer.snapshot.or_areas.len();
-        writer.append_snapshot();
-        writer
-    }
-
-    fn floats_per_frame(&self) -> usize {
-        11 + N_ARTIC + 3 * (self.n_ph + self.n_or) + 2 * TELE_SCOPE
-    }
-
-    fn capture(&mut self, voice: &mut HumanVoice) -> Result<(), String> {
-        voice.telemetry(&mut self.snapshot);
-        if self.snapshot.ph_areas.len() != self.n_ph || self.snapshot.or_areas.len() != self.n_or {
-            return Err("airway tract section count changed mid-render".into());
-        }
-        self.append_snapshot();
-        Ok(())
-    }
-
-    fn append_snapshot(&mut self) {
-        let s = &self.snapshot;
-        let scalars = [
-            s.ph_len,
-            s.or_len,
-            s.velum_port,
-            s.f0,
-            s.voicing,
-            s.p_lung,
-            s.out_rms,
-            s.noise_level,
-            s.noise_node as f64,
-            s.gate,
-            s.clock,
-        ];
-        self.samples_f32.extend(scalars.into_iter().map(|v| v as f32));
-        for slice in [&s.artic, &s.ph_areas, &s.or_areas, &s.pressure_rms, &s.flow] {
-            self.samples_f32.extend_from_slice(slice);
-        }
-        let stride = SCOPE_POINTS / TELE_SCOPE;
-        for scope in [&s.glottal_area, &s.glottal_flow] {
-            self.samples_f32
-                .extend((0..TELE_SCOPE).map(|i| scope[i * stride]));
-        }
-        self.frame_count += 1;
-        debug_assert_eq!(
-            self.samples_f32.len(),
-            self.frame_count as usize * self.floats_per_frame()
-        );
-    }
-
-    fn into_bytes(self, body: BodyMix) -> Vec<u8> {
-        const HEADER_BYTES: usize = 48;
-        let mut out = Vec::with_capacity(HEADER_BYTES + self.samples_f32.len() * 4);
-        out.extend_from_slice(b"CHTL");
-        let header_u32 = [
-            TELE_VERSION,
-            self.sample_rate,
-            TELE_HOP as u32,
-            self.frame_count,
-            self.floats_per_frame() as u32,
-            N_ARTIC as u32,
-            self.n_ph as u32,
-            self.n_or as u32,
-            TELE_SCOPE as u32,
-        ];
-        for word in header_u32 {
-            out.extend_from_slice(&word.to_le_bytes());
-        }
-        out.extend_from_slice(&(body.female as f32).to_le_bytes());
-        out.extend_from_slice(&(body.child as f32).to_le_bytes());
-        for val in self.samples_f32 {
-            out.extend_from_slice(&val.to_le_bytes());
-        }
-        out
-    }
-}
-
 fn frame_val(track: &Option<Vec<f64>>, idx: usize) -> Option<f64> {
     track
         .as_deref()
@@ -204,9 +113,27 @@ fn frame_val(track: &Option<Vec<f64>>, idx: usize) -> Option<f64> {
         .filter(|x| x.is_finite())
 }
 
-fn apply_frame(voice: &mut HumanVoice, frames: &FrameTracks, idx: usize, cfg: &VoiceConfig) {
-    let f0 = frame_val(&frames.f0_hz, idx).filter(|&x| x > 0.0);
-    let pressure = frame_val(&frames.pressure_cmh2o, idx).filter(|&x| x >= 0.0);
+fn apply_frame(
+    voice: &mut HumanVoice,
+    frames: &FrameTracks,
+    resolved_f0: Option<&[f64]>,
+    in_active_phrase: bool,
+    idx: usize,
+    cfg: &VoiceConfig,
+) {
+    let f0 = resolved_f0
+        .and_then(|v| v.get(idx).copied())
+        .filter(|&x| x.is_finite() && x > 0.0);
+    let raw_pressure = frame_val(&frames.pressure_cmh2o, idx).filter(|&x| x >= 0.0);
+    // Keep lung pressure alive inside active phrases so pre-onset consonants and stop closures
+    // retain airflow even when the source track's acoustic RMS dips to silence.
+    let pressure = raw_pressure.map(|p| {
+        if in_active_phrase {
+            p.max(MIN_ACTIVE_PHRASE_PRESSURE_CMH2O.min(cfg.pressure))
+        } else {
+            p
+        }
+    });
     let tension = frame_val(&frames.tension, idx).map(|x| x.clamp(0.0, 1.0));
     let brightness = frame_val(&frames.brightness, idx).map(|x| x.clamp(0.0, 1.0));
     let breathiness = frame_val(&frames.breathiness, idx).map(|x| x.clamp(0.0, 1.0));
@@ -266,11 +193,40 @@ where
 
     chimera::init();
 
+    let mut ordered_phrases: Vec<&Phrase> = req
+        .phrases
+        .iter()
+        .filter(|p| !p.notes.is_empty())
+        .collect();
+    ordered_phrases.sort_by(|a, b| a.t0_sec.total_cmp(&b.t0_sec));
+
     let fs = req.sample_rate as f64;
     let total_samples = (req.duration_sec * fs).round() as usize;
-    let needs_preroll = req.phrases.iter().any(|p| p.t0_sec < 0.4);
+    let needs_preroll = ordered_phrases.iter().any(|p| p.t0_sec < 0.4);
     let pre_roll_sec = if needs_preroll { 0.5 } else { 0.0 };
     let pre_roll_samples = (pre_roll_sec * fs).round() as usize;
+
+    let hop = req.frames.as_ref().map_or(usize::MAX, |f| f.hop_samples);
+    let hop_sec = if hop == usize::MAX {
+        0.01
+    } else {
+        hop as f64 / fs
+    };
+    let first_note_hz = ordered_phrases
+        .first()
+        .and_then(|p| p.notes.first())
+        .map(|n| midi_to_hz(n.midi));
+    let fallback_hz = first_note_hz.unwrap_or_else(|| body_default_f0(req.voice.body));
+    let resolved_f0: Option<Vec<f64>> = req
+        .frames
+        .as_ref()
+        .and_then(|f| f.f0_hz.as_deref())
+        .map(|raw| resolve_continuous_f0(raw, hop_sec, fallback_hz));
+    let continuous_f0 = resolved_f0.is_some();
+    let init_f0 = resolved_f0
+        .as_deref()
+        .and_then(|v| v.first().copied())
+        .unwrap_or(fallback_hz);
 
     let mut voice = HumanVoice::new(fs, req.voice.body.body(), oversample_for(fs));
     if let Some(epilarynx) = req.voice.epilarynx {
@@ -280,9 +236,8 @@ where
         );
     }
 
-    let continuous_f0 = req.frames.as_ref().is_some_and(|f| f.f0_hz.is_some());
-
     voice.set_source(&SourcePatch {
+        f0: Some(init_f0),
         pressure: Some(req.voice.pressure),
         tension: Some(req.voice.tension),
         brightness: Some(req.voice.brightness),
@@ -290,39 +245,31 @@ where
         roughness: Some(req.voice.roughness),
         fry: Some(req.voice.fry),
         vibrato_rate: Some(req.voice.vibrato_rate),
-        glide: Some(if continuous_f0 { req.voice.f0_glide } else { 0.03 }),
+        glide: Some(0.002),
         vibrato_depth: if continuous_f0 { Some(0.0) } else { None },
         ..Default::default()
     });
+    // HumanVoice::new initializes private `f0` and `glottis.f0_now` to 110 Hz; silently settle
+    // pitch with `gate = 0` before scheduling so t = 0.0 never starts with a 110 Hz swoop.
+    let settle_samples = ((0.025 * fs).round() as usize).max(64);
+    let mut settle_buf = vec![0.0f32; settle_samples];
+    voice.render(&mut settle_buf);
+    voice.clock = 0.0;
+    voice.set_source(&SourcePatch {
+        glide: Some(if continuous_f0 { req.voice.f0_glide } else { 0.03 }),
+        ..Default::default()
+    });
 
-    let mut gestures = Vec::new();
-    for phrase in &req.phrases {
-        if phrase.notes.is_empty() {
-            continue;
-        }
-        let plan = plan_song(
-            &phrase.notes,
-            &SongOptions {
-                body: req.voice.body,
-                bpm: 60.0,
-                t0: phrase.t0_sec + pre_roll_sec,
-                vibrato: if continuous_f0 { 0.0 } else { phrase.vibrato_cents },
-            },
-        );
-        for mut g in plan.gestures {
-            if continuous_f0 {
-                // `ControlKey::F0` gestures force a 30 ms glide low-pass inside HumanVoice;
-                // strip them so frame-rate `set_source` tracks natural vibrato/glides cleanly.
-                g.targets.remove(ControlKey::F0);
-                g.targets.remove(ControlKey::VIBRATO);
-                if g.targets.is_empty() {
-                    continue;
-                }
-            }
-            gestures.push(g);
-        }
-    }
-    voice.schedule(&gestures);
+    let mut scheduler = PhraseScheduler::new(
+        ordered_phrases,
+        &req.voice,
+        fs,
+        pre_roll_sec,
+        continuous_f0,
+        resolved_f0.as_deref(),
+        hop_sec,
+    );
+    scheduler.schedule_due(0, &mut voice)?;
 
     if pre_roll_samples > 0 {
         let mut discard = vec![0.0f32; pre_roll_samples];
@@ -332,7 +279,6 @@ where
     let mut tele = record_tele.then(|| TelemetryWriter::start(&mut voice, req.sample_rate));
     let mut samples = vec![0.0f32; total_samples];
 
-    let hop = req.frames.as_ref().map_or(usize::MAX, |f| f.hop_samples);
     let mut pos = 0usize;
     let mut frame_idx = 0usize;
     let mut next_frame = if req.frames.is_some() { 0 } else { usize::MAX };
@@ -342,15 +288,30 @@ where
     on_progress(0, total_samples);
 
     while pos < total_samples {
+        scheduler.schedule_due(pos, &mut voice)?;
+        let t_song = pos as f64 / fs;
+        scheduler.prune_windows(t_song);
+
         if pos == next_frame
             && let Some(frames) = &req.frames
         {
-            apply_frame(&mut voice, frames, frame_idx, &req.voice);
+            let in_active_phrase = scheduler.is_active_phrase(t_song);
+            apply_frame(
+                &mut voice,
+                frames,
+                resolved_f0.as_deref(),
+                in_active_phrase,
+                frame_idx,
+                &req.voice,
+            );
             frame_idx += 1;
             next_frame = frame_idx.saturating_mul(hop);
         }
 
-        let end = next_frame.min(next_tele).min(total_samples);
+        let end = next_frame
+            .min(next_tele)
+            .min(scheduler.next_schedule_sample())
+            .min(total_samples);
         voice.render(&mut samples[pos..end]);
         pos = end;
 
@@ -367,76 +328,18 @@ where
         }
     }
 
+    if voice.score.dropped > 0 {
+        return Err(format!(
+            "gesture score overflow: dropped {} gestures",
+            voice.score.dropped
+        ));
+    }
+
     Ok(RenderOutput {
         sample_rate: req.sample_rate,
         samples,
         tele: tele.map(|w| w.into_bytes(req.voice.body)),
     })
-}
-
-/// Encode mono samples as a RIFF WAV byte buffer (16-bit PCM or 32-bit IEEE float).
-pub fn encode_wav(samples: &[f32], sample_rate: u32, float_pcm: bool) -> Result<Vec<u8>, String> {
-    let (format_tag, bytes_per_sample): (u16, u32) = if float_pcm { (3, 4) } else { (1, 2) };
-    let sample_count =
-        u32::try_from(samples.len()).map_err(|_| "WAV sample count exceeds 4 GiB RIFF limit")?;
-    let data_bytes = sample_count
-        .checked_mul(bytes_per_sample)
-        .ok_or("WAV data size exceeds 4 GiB RIFF limit")?;
-    let riff_size = 36u32
-        .checked_add(data_bytes)
-        .ok_or("WAV total size exceeds 4 GiB RIFF limit")?;
-    let byte_rate = sample_rate
-        .checked_mul(bytes_per_sample)
-        .ok_or("sample rate overflows WAV byte rate")?;
-
-    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
-    wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&riff_size.to_le_bytes());
-    wav.extend_from_slice(b"WAVE");
-    wav.extend_from_slice(b"fmt ");
-    wav.extend_from_slice(&16u32.to_le_bytes());
-    wav.extend_from_slice(&format_tag.to_le_bytes());
-    wav.extend_from_slice(&1u16.to_le_bytes());
-    wav.extend_from_slice(&sample_rate.to_le_bytes());
-    wav.extend_from_slice(&byte_rate.to_le_bytes());
-    wav.extend_from_slice(&(bytes_per_sample as u16).to_le_bytes());
-    wav.extend_from_slice(&((bytes_per_sample * 8) as u16).to_le_bytes());
-    wav.extend_from_slice(b"data");
-    wav.extend_from_slice(&data_bytes.to_le_bytes());
-
-    for &sample in samples {
-        if float_pcm {
-            let clean = if sample.is_finite() { sample } else { 0.0 };
-            wav.extend_from_slice(&clean.to_le_bytes());
-        } else {
-            let clamped = if sample.is_finite() {
-                (sample as f64).clamp(-1.0, 1.0)
-            } else {
-                0.0
-            };
-            let pcm = (clamped * 32767.0).round() as i16;
-            wav.extend_from_slice(&pcm.to_le_bytes());
-        }
-    }
-
-    Ok(wav)
-}
-
-/// Write a mono WAV file (16-bit PCM or 32-bit IEEE float).
-pub fn write_wav(
-    path: &Path,
-    samples: &[f32],
-    sample_rate: u32,
-    float_pcm: bool,
-) -> std::io::Result<()> {
-    let bytes = encode_wav(samples, sample_rate, float_pcm)
-        .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
-    if let Some(dir) = path.parent()
-        && !dir.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(path, bytes)
 }
 
 #[cfg(test)]
@@ -559,20 +462,6 @@ mod tests {
     }
 
     #[test]
-    fn encodes_valid_wav_headers() {
-        let samples = [0.0f32, 0.5, -0.5, f32::NAN];
-        let pcm16 = encode_wav(&samples, 48_000, false).expect("encode_wav pcm16 failed");
-        assert_eq!(&pcm16[0..4], b"RIFF");
-        assert_eq!(&pcm16[8..12], b"WAVE");
-        assert_eq!(pcm16.len(), 44 + samples.len() * 2);
-
-        let f32_wav = encode_wav(&samples, 48_000, true).expect("encode_wav float failed");
-        assert_eq!(&f32_wav[0..4], b"RIFF");
-        assert_eq!(&f32_wav[8..12], b"WAVE");
-        assert_eq!(f32_wav.len(), 44 + samples.len() * 4);
-    }
-
-    #[test]
     fn reports_monotonic_progress() {
         let req = RenderRequest {
             sample_rate: 48_000,
@@ -602,5 +491,125 @@ mod tests {
             Some((out.samples.len(), out.samples.len()))
         );
         assert!(updates.windows(2).all(|w| w[0].0 <= w[1].0 && w[0].1 == w[1].1));
+    }
+
+    #[test]
+    fn initializes_pitch_without_110hz_startup_swoop() {
+        let mut f0_hz = vec![0.0; 90];
+        for x in &mut f0_hz[45..] {
+            *x = 440.0;
+        }
+        let req = RenderRequest {
+            sample_rate: 48_000,
+            duration_sec: 0.9,
+            voice: VoiceConfig {
+                body: BodyMix { female: 1.0, child: 0.0 },
+                ..Default::default()
+            },
+            phrases: vec![Phrase {
+                t0_sec: 0.45,
+                vibrato_cents: 0.0,
+                notes: vec![SungNote {
+                    midi: 69.0,
+                    beats: 0.35,
+                    syl: syl("la", &["l"], "ɑ", &[], true, true),
+                }],
+            }],
+            frames: Some(FrameTracks {
+                hop_samples: 480,
+                f0_hz: Some(f0_hz),
+                pressure_cmh2o: Some(vec![8.5; 90]),
+                ..Default::default()
+            }),
+        };
+        let out = render(&req, true).expect("render failed");
+        let tele = out.tele.expect("missing tele");
+        let frame_len = u32::from_le_bytes(tele[20..24].try_into().unwrap()) as usize;
+        let read_tele_f0 = |frame: usize| -> f32 {
+            let offset = 48 + (frame * frame_len + 3) * 4;
+            f32::from_le_bytes(tele[offset..offset + 4].try_into().unwrap())
+        };
+        assert!(read_tele_f0(0) > 400.0, "expected initial f0 > 400 Hz, got {}", read_tele_f0(0));
+        let onset_frame = (0.45 * 48_000.0) as usize / TELE_HOP;
+        assert!(
+            read_tele_f0(onset_frame) > 400.0,
+            "expected onset f0 > 400 Hz, got {}",
+            read_tele_f0(onset_frame)
+        );
+    }
+
+    #[test]
+    fn preserves_phrase_initial_consonant_airflow_when_pressure_drops() {
+        let mut pressure = vec![0.0; 100];
+        for p in &mut pressure[45..] {
+            *p = 8.5;
+        }
+        let req = RenderRequest {
+            sample_rate: 48_000,
+            duration_sec: 1.0,
+            voice: VoiceConfig::default(),
+            phrases: vec![Phrase {
+                t0_sec: 0.45,
+                vibrato_cents: 0.0,
+                notes: vec![SungNote {
+                    midi: 57.0,
+                    beats: 0.45,
+                    syl: syl("stɑ", &["s", "t"], "ɑ", &[], true, true),
+                }],
+            }],
+            frames: Some(FrameTracks {
+                hop_samples: 480,
+                f0_hz: Some(vec![220.0; 100]),
+                pressure_cmh2o: Some(pressure),
+                ..Default::default()
+            }),
+        };
+        let out = render(&req, false).expect("render failed");
+        let pre_onset = &out.samples[14_400..21_120];
+        let pre_rms = (pre_onset.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>()
+            / pre_onset.len() as f64)
+            .sqrt();
+        assert!(
+            pre_rms > 0.002,
+            "expected audible pre-vowel consonant energy, got rms={pre_rms}"
+        );
+    }
+
+    #[test]
+    fn lazy_scheduling_renders_phrases_past_lookahead_window() {
+        let req = RenderRequest {
+            sample_rate: 48_000,
+            duration_sec: 3.2,
+            voice: VoiceConfig::default(),
+            phrases: vec![
+                Phrase {
+                    t0_sec: 0.2,
+                    vibrato_cents: 0.0,
+                    notes: vec![SungNote {
+                        midi: 60.0,
+                        beats: 0.4,
+                        syl: syl("la", &["l"], "ɑ", &[], true, true),
+                    }],
+                },
+                Phrase {
+                    t0_sec: 2.5,
+                    vibrato_cents: 0.0,
+                    notes: vec![SungNote {
+                        midi: 64.0,
+                        beats: 0.4,
+                        syl: syl("la", &["l"], "ɑ", &[], true, true),
+                    }],
+                },
+            ],
+            frames: None,
+        };
+        let out = render(&req, false).expect("multi-window render failed");
+        for (start, end) in [(7_200usize, 26_400usize), (117_600usize, 139_200usize)] {
+            let slice = &out.samples[start..end];
+            let rms = (slice.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>()
+                / slice.len() as f64)
+                .sqrt();
+            assert!(rms > 0.005, "expected audible phrase in [{start}..{end}], rms={rms}");
+        }
     }
 }

@@ -14,6 +14,7 @@ MIN_SAMPLE_RATE = 8_000
 MAX_SAMPLE_RATE = 192_000
 MAX_DURATION_SEC = 3_600.0
 DEFAULT_FRAME_HOP = 480
+DEFAULT_F0_GLIDE = 0.015
 
 
 def _require_finite(value: Any, name: str) -> float:
@@ -81,7 +82,7 @@ class VoiceConfig:
     roughness: float = 0.1
     fry: float = 0.0
     vibrato_rate: float = 6.0
-    f0_glide: float = 0.003
+    f0_glide: float = DEFAULT_F0_GLIDE
 
     def validate(self) -> None:
         self.body.validate()
@@ -140,7 +141,7 @@ class VoiceConfig:
             roughness=float(data.get("roughness", 0.1)),
             fry=float(data.get("fry", 0.0)),
             vibrato_rate=float(data.get("vibrato_rate", 6.0)),
-            f0_glide=float(data.get("f0_glide", 0.003)),
+            f0_glide=float(data.get("f0_glide", DEFAULT_F0_GLIDE)),
         )
 
 

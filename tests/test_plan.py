@@ -271,6 +271,8 @@ def test_build_song_ir_english_and_german(tmp_path: Path) -> None:
         mean_confidence=0.92,
     )
     en_res = build_song_ir(analysis, en_align, dict_path=dict_path)
+    assert PlanConfig().epilarynx == pytest.approx(0.70)
+    assert en_res.song_ir.voice.epilarynx == pytest.approx(0.70)
     assert en_res.used_lexicon is True
     assert en_res.phrase_count == 2
     assert en_res.word_count == 3
