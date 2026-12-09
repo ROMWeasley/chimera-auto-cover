@@ -24,6 +24,7 @@ This repository does **not** bundle or distribute any pretrained neural model we
 |---|---|---|---|---|
 | `uvr-mdx-voc-ft` | `UVR-MDX-NET-Voc_FT.onnx` | `separate` | `TRvlvr/model_repo` (`all_public_uvr_models`) | UVR MIT attribution requested; verify dataset restrictions (e.g. MUSDB18 non-commercial terms) before commercial use |
 | `kim-vocal-2` | `Kim_Vocal_2.onnx` | `separate` | `TRvlvr/model_repo` (`all_public_uvr_models`) | UVR MIT attribution requested (Kimberley Jensen); verify dataset restrictions before commercial use |
+| `uvr-mdx-kara-2` | `UVR_MDXNET_KARA_2.onnx` | `lead` | `TRvlvr/model_repo` (`all_public_uvr_models`) | UVR MIT attribution requested (`UVR-MDX-NET Karaoke 2`, lead/backing vocal isolation); verify dataset restrictions (e.g. MUSDB18 non-commercial terms) before commercial use |
 | `foxjoy-reverb-hq` | `Reverb_HQ_By_FoxJoy.onnx` | `dereverb` | `TRvlvr/model_repo` (`all_public_uvr_models`) | UVR MIT attribution requested (FoxJoy); verify dataset restrictions before commercial use |
 
 ### Forced Alignment (EN / DE)

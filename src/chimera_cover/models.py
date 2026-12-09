@@ -35,6 +35,7 @@ MAX_REDIRECTS = 5
 DOWNLOAD_CHUNK_BYTES = 65_536
 
 DEFAULT_VOCAL_MODEL = "uvr-mdx-voc-ft"
+DEFAULT_LEAD_MODEL = "uvr-mdx-kara-2"
 DEFAULT_DEREVERB_MODEL = "foxjoy-reverb-hq"
 DEFAULT_ALIGN_MODELS: dict[str, str] = {"en": "wav2vec2-en", "de": "wav2vec2-de"}
 DEFAULT_ASR_MODEL = "whisper-base"
@@ -221,6 +222,30 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
             compensate=1.009,
             primary_stem="vocals",
             secondary_stem="instrumental",
+        ),
+    ),
+    "uvr-mdx-kara-2": ModelSpec(
+        model_id="uvr-mdx-kara-2",
+        filename="UVR_MDXNET_KARA_2.onnx",
+        stage="lead",
+        url="https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR_MDXNET_KARA_2.onnx",
+        sha256="bf32e15105a09c0f7dddd2b67346146334d6f3ecb399ed7638eba2ab07cbf5f4",
+        size_bytes=52_786_726,
+        attribution="Ultimate Vocal Remover (UVR) — Anjok07 & aufr33",
+        license_note="UVR MIT attribution requested; weights hosted by TRvlvr/model_repo",
+        usage_caveat=(
+            "Community karaoke/lead-vocal isolation checkpoint; verify dataset restrictions "
+            "(e.g. MUSDB18 non-commercial terms) before commercial use."
+        ),
+        mdx=MdxNetParams(
+            sample_rate=44_100,
+            n_fft=5120,
+            hop_length=1024,
+            dim_f=2048,
+            dim_t=256,
+            compensate=1.065,
+            primary_stem="backing",
+            secondary_stem="lead_vocals",
         ),
     ),
     "foxjoy-reverb-hq": ModelSpec(

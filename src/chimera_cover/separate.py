@@ -17,11 +17,19 @@ import soundfile as sf
 from chimera_cover.ingest import IngestError, _validate_input_file
 from chimera_cover.ir import MAX_DURATION_SEC, MAX_SAMPLE_RATE, MIN_SAMPLE_RATE
 from chimera_cover.models import (
+    DEFAULT_DEREVERB_MODEL,
+    DEFAULT_LEAD_MODEL,
     DEFAULT_VOCAL_MODEL,
     MdxNetParams,
+    ModelError,
     get_model_spec,
+    model_local_status,
     verify_model,
 )
+
+LEAD_MIN_PRE_ACTIVE_RATIO = 0.10
+LEAD_MIN_ACTIVE_RETENTION = 0.40
+LEAD_MAX_RMS_DROP_DB = 7.0
 
 
 class SeparationError(RuntimeError):
@@ -98,14 +106,19 @@ class SeparationResult:
     model_id: str
     sample_rate: int
     num_samples: int
+    lead_model_id: str | None = None
     dereverb_model_id: str | None = None
+    vocals_backing_path: Path | None = None
     vocals_wet_path: Path | None = None
+    lead_fallback_reason: str | None = None
     elapsed_sec: float | None = None
     chunks_processed: int | None = None
+    lead_chunks: int | None = None
     dereverb_chunks: int | None = None
     input_stats: AudioStats | None = None
     vocals_stats: AudioStats | None = None
     instrumental_stats: AudioStats | None = None
+    vocals_backing_stats: AudioStats | None = None
     vocals_wet_stats: AudioStats | None = None
 
 
@@ -386,12 +399,86 @@ def _to_stereo_2n(data: np.ndarray) -> np.ndarray:
     )
 
 
+def resolve_dereverb_model(
+    dereverb_model_id: str | None,
+    *,
+    models_dir: str | Path | None = None,
+) -> str | None:
+    """Resolve 'auto' dereverb selection to DEFAULT_DEREVERB_MODEL when installed locally."""
+    if dereverb_model_id is None:
+        return None
+    if dereverb_model_id != "auto":
+        return dereverb_model_id
+    status, dest = model_local_status(DEFAULT_DEREVERB_MODEL, models_dir=models_dir)
+    if status == "installed":
+        return DEFAULT_DEREVERB_MODEL
+    if status == "missing":
+        return None
+    raise ModelError(
+        f"installed de-reverb model {DEFAULT_DEREVERB_MODEL!r} at {dest} is corrupt; "
+        f"run: chimera-cover models download {DEFAULT_DEREVERB_MODEL} --force"
+    )
+
+
+def _run_mdx_pass(
+    stereo: np.ndarray,
+    orig_sr: int,
+    orig_n: int,
+    model_id: str,
+    model_path: Path,
+    params: MdxNetParams,
+    *,
+    stage_name: str,
+    overlap: float,
+    num_threads: int,
+    on_stage: Callable[[str, str], None] | None,
+    on_progress: Callable[[str, int, int], None] | None,
+) -> tuple[np.ndarray, int | None]:
+    """Resample to model sample rate, run ONNX inference, and resample back to orig_sr."""
+    chunks_total: int | None = None
+
+    def _progress(done: int, total: int) -> None:
+        nonlocal chunks_total
+        chunks_total = total
+        if on_progress is not None:
+            on_progress(stage_name, done, total)
+
+    if orig_sr != params.sample_rate and stage_name == "separate" and on_stage is not None:
+        on_stage("resample_in", f"Resampling {orig_sr} Hz -> {params.sample_rate} Hz")
+    model_in = resample_stereo(stereo, orig_sr, params.sample_rate)
+
+    if on_stage is not None:
+        on_stage(stage_name, f"Running {model_id} on CPU ({num_threads} threads)")
+    pred_model_sr = run_mdx_onnx(
+        model_in,
+        model_path,
+        params,
+        overlap=overlap,
+        num_threads=num_threads,
+        on_progress=_progress,
+    )
+    del model_in
+
+    if params.sample_rate != orig_sr and stage_name == "separate" and on_stage is not None:
+        on_stage("resample_out", f"Resampling {params.sample_rate} Hz -> {orig_sr} Hz")
+    pred_orig = resample_stereo(
+        pred_model_sr,
+        params.sample_rate,
+        orig_sr,
+        target_len=orig_n,
+    )
+    del pred_model_sr
+    return pred_orig, chunks_total
+
+
 def separate_audio(
     audio_path: str | Path,
     work_dir: str | Path,
     *,
     model_id: str = DEFAULT_VOCAL_MODEL,
+    lead_model_id: str | None = None,
     dereverb_model_id: str | None = None,
+    lead_fallback: bool = True,
     models_dir: str | Path | None = None,
     overlap: float = 0.25,
     num_threads: int = 2,
@@ -440,15 +527,26 @@ def separate_audio(
         raise SeparationError(f"model {model_id!r} has stage {spec.stage!r}, expected 'separate'")
     model_path = verify_model(model_id, models_dir=models_dir)
 
+    lead_spec = None
+    lead_path: Path | None = None
+    if lead_model_id is not None:
+        lead_spec = get_model_spec(lead_model_id)
+        if lead_spec.stage != "lead" or lead_spec.mdx is None:
+            raise SeparationError(
+                f"model {lead_model_id!r} has stage {lead_spec.stage!r}, expected 'lead'"
+            )
+        lead_path = verify_model(lead_model_id, models_dir=models_dir)
+
+    resolved_dereverb_id = resolve_dereverb_model(dereverb_model_id, models_dir=models_dir)
     dereverb_spec = None
     dereverb_path: Path | None = None
-    if dereverb_model_id is not None:
-        dereverb_spec = get_model_spec(dereverb_model_id)
+    if resolved_dereverb_id is not None:
+        dereverb_spec = get_model_spec(resolved_dereverb_id)
         if dereverb_spec.stage != "dereverb" or dereverb_spec.mdx is None:
             raise SeparationError(
-                f"model {dereverb_model_id!r} has stage {dereverb_spec.stage!r}, expected 'dereverb'"
+                f"model {resolved_dereverb_id!r} has stage {dereverb_spec.stage!r}, expected 'dereverb'"
             )
-        dereverb_path = verify_model(dereverb_model_id, models_dir=models_dir)
+        dereverb_path = verify_model(resolved_dereverb_id, models_dir=models_dir)
 
     raw_audio, orig_sr = sf.read(str(resolved), dtype="float32", always_2d=True)
     orig_stereo = _to_stereo_2n(raw_audio)
@@ -463,37 +561,19 @@ def separate_audio(
         input_file_size = None
     input_stats = compute_audio_stats(orig_stereo, orig_sr, file_size_bytes=input_file_size)
 
-    if orig_sr != spec.mdx.sample_rate:
-        _emit_stage("resample_in", f"Resampling {orig_sr} Hz -> {spec.mdx.sample_rate} Hz")
-    model_in = resample_stereo(orig_stereo, orig_sr, spec.mdx.sample_rate)
-
-    chunks_processed: int | None = None
-
-    def _sep_progress(done: int, total: int) -> None:
-        nonlocal chunks_processed
-        chunks_processed = total
-        if on_progress is not None:
-            on_progress("separate", done, total)
-
-    _emit_stage("separate", f"Running {model_id} on CPU ({num_threads} threads)")
-    primary_model_sr = run_mdx_onnx(
-        model_in,
+    primary_orig, chunks_processed = _run_mdx_pass(
+        orig_stereo,
+        orig_sr,
+        orig_n,
+        model_id,
         model_path,
         spec.mdx,
+        stage_name="separate",
         overlap=overlap,
         num_threads=num_threads,
-        on_progress=_sep_progress,
+        on_stage=on_stage,
+        on_progress=on_progress,
     )
-    del model_in
-    if spec.mdx.sample_rate != orig_sr:
-        _emit_stage("resample_out", f"Resampling {spec.mdx.sample_rate} Hz -> {orig_sr} Hz")
-    primary_orig = resample_stereo(
-        primary_model_sr,
-        spec.mdx.sample_rate,
-        orig_sr,
-        target_len=orig_n,
-    )
-    del primary_model_sr
 
     if spec.mdx.primary_stem == "vocals":
         vocals = primary_orig
@@ -508,48 +588,94 @@ def separate_audio(
     work_path.mkdir(parents=True, exist_ok=True)
     vocals_path = work_path / "vocals.wav"
     instrumental_path = work_path / "instrumental.wav"
+    vocals_backing_path: Path | None = None
+    vocals_backing_stats: AudioStats | None = None
+    lead_chunks: int | None = None
+    lead_fallback_reason: str | None = None
     vocals_wet_path: Path | None = None
     vocals_wet_stats: AudioStats | None = None
     dereverb_chunks: int | None = None
 
-    if dereverb_spec is not None and dereverb_path is not None:
+    # De-reverb before lead isolation so stereo reverb doesn't look like backing harmonies.
+    if dereverb_spec is not None and dereverb_path is not None and resolved_dereverb_id is not None:
+        assert dereverb_spec.mdx is not None
         vocals_wet_path = work_path / "vocals_wet.wav"
         sf.write(str(vocals_wet_path), vocals.T, orig_sr, subtype="FLOAT")
         vocals_wet_stats = compute_audio_stats(
             vocals, orig_sr, file_size_bytes=vocals_wet_path.stat().st_size
         )
 
-        wet_in = resample_stereo(vocals, orig_sr, dereverb_spec.mdx.sample_rate)
-
-        def _derev_progress(done: int, total: int) -> None:
-            nonlocal dereverb_chunks
-            dereverb_chunks = total
-            if on_progress is not None:
-                on_progress("dereverb", done, total)
-
-        _emit_stage("dereverb", f"Running {dereverb_model_id} on CPU ({num_threads} threads)")
-        pred_model_sr = run_mdx_onnx(
-            wet_in,
+        pred_orig, dereverb_chunks = _run_mdx_pass(
+            vocals,
+            orig_sr,
+            orig_n,
+            resolved_dereverb_id,
             dereverb_path,
             dereverb_spec.mdx,
+            stage_name="dereverb",
             overlap=overlap,
             num_threads=num_threads,
-            on_progress=_derev_progress,
+            on_stage=on_stage,
+            on_progress=on_progress,
         )
-        del wet_in
-        pred_orig = resample_stereo(
-            pred_model_sr,
-            dereverb_spec.mdx.sample_rate,
-            orig_sr,
-            target_len=orig_n,
-        )
-        del pred_model_sr
-
         if dereverb_spec.mdx.primary_stem == "reverb":
             vocals = np.ascontiguousarray(vocals - pred_orig, dtype=np.float32)
         else:
             vocals = pred_orig
         del pred_orig
+        gc.collect()
+
+    if lead_spec is not None and lead_path is not None and lead_model_id is not None:
+        assert lead_spec.mdx is not None
+        pre_lead_stats = compute_audio_stats(vocals, orig_sr)
+        lead_pred, lead_chunks = _run_mdx_pass(
+            vocals,
+            orig_sr,
+            orig_n,
+            lead_model_id,
+            lead_path,
+            lead_spec.mdx,
+            stage_name="lead",
+            overlap=overlap,
+            num_threads=num_threads,
+            on_stage=on_stage,
+            on_progress=on_progress,
+        )
+        if lead_spec.mdx.primary_stem in ("vocals", "lead_vocals"):
+            lead_vocals = lead_pred
+            backing_vocals = np.ascontiguousarray(vocals - lead_vocals, dtype=np.float32)
+        else:
+            backing_vocals = lead_pred
+            lead_vocals = np.ascontiguousarray(vocals - backing_vocals, dtype=np.float32)
+        del lead_pred
+
+        post_lead_stats = compute_audio_stats(lead_vocals, orig_sr)
+        lead_collapsed = (
+            lead_fallback
+            and pre_lead_stats.active_ratio >= LEAD_MIN_PRE_ACTIVE_RATIO
+            and (
+                post_lead_stats.active_ratio < LEAD_MIN_ACTIVE_RETENTION * pre_lead_stats.active_ratio
+                or post_lead_stats.rms_dbfs < pre_lead_stats.rms_dbfs - LEAD_MAX_RMS_DROP_DB
+            )
+        )
+        if lead_collapsed:
+            lead_fallback_reason = (
+                f"active vocals dropped {pre_lead_stats.active_ratio * 100.0:.0f}% -> "
+                f"{post_lead_stats.active_ratio * 100.0:.0f}% "
+                f"({post_lead_stats.rms_dbfs - pre_lead_stats.rms_dbfs:+.1f} dB); "
+                "kept full vocals (likely stereo-doubled lead)"
+            )
+            _emit_stage("lead_fallback", f"Lead isolation skipped: {lead_fallback_reason}")
+            del lead_vocals, backing_vocals
+        else:
+            del vocals
+            vocals_backing_path = work_path / "vocals_backing.wav"
+            sf.write(str(vocals_backing_path), backing_vocals.T, orig_sr, subtype="FLOAT")
+            vocals_backing_stats = compute_audio_stats(
+                backing_vocals, orig_sr, file_size_bytes=vocals_backing_path.stat().st_size
+            )
+            vocals = lead_vocals
+            del backing_vocals
         gc.collect()
 
     _emit_stage("write", "Writing 32-bit float WAV stems")
@@ -566,13 +692,18 @@ def separate_audio(
         model_id=model_id,
         sample_rate=orig_sr,
         num_samples=orig_n,
-        dereverb_model_id=dereverb_model_id,
+        lead_model_id=lead_model_id,
+        dereverb_model_id=resolved_dereverb_id,
+        vocals_backing_path=vocals_backing_path,
         vocals_wet_path=vocals_wet_path,
+        lead_fallback_reason=lead_fallback_reason,
         elapsed_sec=time.monotonic() - t0,
         chunks_processed=chunks_processed,
+        lead_chunks=lead_chunks,
         dereverb_chunks=dereverb_chunks,
         input_stats=input_stats,
         vocals_stats=vocals_stats,
         instrumental_stats=instrumental_stats,
+        vocals_backing_stats=vocals_backing_stats,
         vocals_wet_stats=vocals_wet_stats,
     )

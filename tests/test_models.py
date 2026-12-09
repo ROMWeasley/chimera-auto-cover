@@ -59,9 +59,9 @@ class _FakeOpener:
 
 def test_manifest_specs_are_valid() -> None:
     specs = list_models()
-    assert len(specs) >= 8
+    assert len(specs) >= 9
     for spec in specs:
-        assert spec.stage in ("separate", "dereverb", "align", "transcribe", "g2p")
+        assert spec.stage in ("separate", "lead", "dereverb", "align", "transcribe", "g2p")
         assert spec.total_size_bytes > 0
         assert len(spec.manifest_sha256) == 64
         int(spec.manifest_sha256, 16)
@@ -385,6 +385,7 @@ def test_cli_models_list_and_verify(tmp_path: Path, capsys: pytest.CaptureFixtur
     assert cli_main(["models", "list", "--models-dir", str(cache_dir)]) == 0
     out = capsys.readouterr().out
     assert "uvr-mdx-voc-ft" in out
+    assert "uvr-mdx-kara-2" in out
     assert "foxjoy-reverb-hq" in out
     assert "wav2vec2-en" in out
     assert "wav2vec2-de" in out

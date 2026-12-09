@@ -29,6 +29,8 @@ from chimera_cover.ir import DEFAULT_SAMPLE_RATE, SongIR, load_song_ir, save_son
 from chimera_cover.models import (
     DEFAULT_ALIGN_MODELS,
     DEFAULT_ASR_MODEL,
+    DEFAULT_DEREVERB_MODEL,
+    DEFAULT_LEAD_MODEL,
     DEFAULT_VOCAL_MODEL,
     ModelError,
     default_models_dir,
@@ -48,7 +50,13 @@ from chimera_cover.plan import (
     plan_song_ir_files,
 )
 from chimera_cover.render import RenderError, find_renderer, render_request_file, render_song_ir
-from chimera_cover.separate import AudioStats, SeparationError, compute_audio_stats, separate_audio
+from chimera_cover.separate import (
+    AudioStats,
+    SeparationError,
+    compute_audio_stats,
+    resolve_dereverb_model,
+    separate_audio,
+)
 from chimera_cover.transcribe import TranscribeError, transcribe_vocals
 from chimera_cover.ui import (
     ProgressBar,
@@ -123,7 +131,22 @@ def build_parser() -> argparse.ArgumentParser:
     sep_p.add_argument("input_wav", type=Path, help="Input mono or stereo WAV file")
     sep_p.add_argument("work_dir", type=Path, help="Output directory for vocals.wav and instrumental.wav")
     sep_p.add_argument("--model", default=DEFAULT_VOCAL_MODEL, help="Vocal separation model ID")
-    sep_p.add_argument("--dereverb", default=None, help="Optional de-reverb model ID (e.g. foxjoy-reverb-hq)")
+    sep_p.add_argument(
+        "--lead-only",
+        action="store_true",
+        help=f"Run {DEFAULT_LEAD_MODEL} after separation to isolate centered lead vocals (auto-falls back if lead is stereo-doubled)",
+    )
+    derev_group = sep_p.add_mutually_exclusive_group()
+    derev_group.add_argument(
+        "--dereverb",
+        default=None,
+        help=f"De-reverb model ID (defaults automatically to {DEFAULT_DEREVERB_MODEL} when installed)",
+    )
+    derev_group.add_argument(
+        "--no-dereverb",
+        action="store_true",
+        help="Disable automatic de-reverb even if installed locally",
+    )
     sep_p.add_argument("--models-dir", type=Path, default=None, help="Override local model cache directory")
     sep_p.add_argument("--overlap", type=float, default=0.25, help="Chunk overlap ratio in [0.0, 0.75]")
     sep_p.add_argument("--threads", type=int, default=2, help="ONNX Runtime intra-op CPU threads (1-4)")
@@ -627,6 +650,10 @@ def _handle_models(args: argparse.Namespace, ui: TerminalUI) -> int:
 
 
 def _handle_separate(args: argparse.Namespace, ui: TerminalUI) -> int:
+    lead_model_id = DEFAULT_LEAD_MODEL if args.lead_only else None
+    dereverb_req = None if args.no_dereverb else (args.dereverb if args.dereverb is not None else "auto")
+    effective_dereverb = resolve_dereverb_model(dereverb_req, models_dir=args.models_dir)
+
     active_bar: ProgressBar | None = None
     active_stage: str | None = None
 
@@ -640,12 +667,13 @@ def _handle_separate(args: argparse.Namespace, ui: TerminalUI) -> int:
     def _on_stage(stage: str, message: str) -> None:
         nonlocal active_bar, active_stage
         _close_bar()
-        if stage in ("separate", "dereverb"):
-            label = (
-                f"Separating ({args.model})"
-                if stage == "separate"
-                else f"De-reverbing ({args.dereverb})"
-            )
+        if stage in ("separate", "lead", "dereverb"):
+            if stage == "separate":
+                label = f"Separating ({args.model})"
+            elif stage == "lead":
+                label = f"Isolating lead ({lead_model_id})"
+            else:
+                label = f"De-reverbing ({effective_dereverb})"
             active_stage = stage
             active_bar = ui.progress(
                 label,
@@ -667,7 +695,8 @@ def _handle_separate(args: argparse.Namespace, ui: TerminalUI) -> int:
             args.input_wav,
             args.work_dir,
             model_id=args.model,
-            dereverb_model_id=args.dereverb,
+            lead_model_id=lead_model_id,
+            dereverb_model_id=effective_dereverb,
             models_dir=args.models_dir,
             overlap=args.overlap,
             num_threads=args.threads,
@@ -683,20 +712,30 @@ def _handle_separate(args: argparse.Namespace, ui: TerminalUI) -> int:
     if ui.quiet:
         print(f"vocals -> {sanitize_text(res.vocals_path)}")
         print(f"instrumental -> {sanitize_text(res.instrumental_path)}")
+        if res.vocals_backing_path is not None:
+            print(f"vocals_backing -> {sanitize_text(res.vocals_backing_path)}")
         if res.vocals_wet_path is not None:
             print(f"vocals_wet -> {sanitize_text(res.vocals_wet_path)}")
         return 0
 
     duration_sec = res.num_samples / res.sample_rate
+    model_chain = [res.model_id]
+    if res.dereverb_model_id:
+        model_chain.append(res.dereverb_model_id)
+    if res.lead_model_id:
+        model_chain.append(res.lead_model_id)
+
     rows: list[tuple[str, object]] = [
         ("Duration", f"{format_duration(duration_sec)} @ {format_hz(res.sample_rate)}"),
-        ("Model", res.model_id + (f" + {res.dereverb_model_id}" if res.dereverb_model_id else "")),
+        ("Model", " + ".join(model_chain)),
     ]
     if res.chunks_processed is not None:
-        chunk_desc = f"{res.chunks_processed} separation"
+        chunk_parts = [f"{res.chunks_processed} separation"]
         if res.dereverb_chunks is not None:
-            chunk_desc += f" + {res.dereverb_chunks} dereverb"
-        rows.append(("Chunks", chunk_desc))
+            chunk_parts.append(f"{res.dereverb_chunks} dereverb")
+        if res.lead_chunks is not None:
+            chunk_parts.append(f"{res.lead_chunks} lead")
+        rows.append(("Chunks", " + ".join(chunk_parts)))
     if res.input_stats is not None:
         rows.append(("Input", _format_stats_summary(res.input_stats)))
     if res.vocals_stats is not None:
@@ -709,6 +748,16 @@ def _handle_separate(args: argparse.Namespace, ui: TerminalUI) -> int:
         )
     else:
         rows.append(("Instrumental", str(res.instrumental_path)))
+    if res.vocals_backing_path is not None:
+        if res.vocals_backing_stats is not None:
+            rows.append(
+                (
+                    "Vocals (backing)",
+                    f"{res.vocals_backing_path} ({_format_stats_summary(res.vocals_backing_stats)})",
+                )
+            )
+        else:
+            rows.append(("Vocals (backing)", str(res.vocals_backing_path)))
     if res.vocals_wet_path is not None:
         if res.vocals_wet_stats is not None:
             rows.append(
@@ -716,6 +765,8 @@ def _handle_separate(args: argparse.Namespace, ui: TerminalUI) -> int:
             )
         else:
             rows.append(("Vocals (wet)", str(res.vocals_wet_path)))
+    if res.lead_fallback_reason is not None:
+        rows.append(("Lead fallback", res.lead_fallback_reason))
     if res.elapsed_sec is not None:
         rtf = duration_sec / max(res.elapsed_sec, 1e-6)
         rows.append(("Elapsed", f"{format_duration(res.elapsed_sec)} ({rtf:.2f}x realtime)"))
@@ -824,6 +875,13 @@ def _handle_analyze(args: argparse.Namespace, ui: TerminalUI) -> int:
             f"female={analysis.suggested_body.female:.2f}, child={analysis.suggested_body.child:.2f}",
         ),
     ]
+    formant_parts: list[str] = []
+    if analysis.formant_f3_hz is not None:
+        formant_parts.append(f"F3 {analysis.formant_f3_hz:.0f} Hz")
+    if analysis.formant_f4_hz is not None:
+        formant_parts.append(f"F4 {analysis.formant_f4_hz:.0f} Hz")
+    if formant_parts:
+        rows.append(("Formants", ", ".join(formant_parts)))
     if out_json is not None:
         json_size = out_json.stat().st_size if out_json.is_file() else 0
         rows.append(("Analysis", f"{out_json} ({format_bytes(json_size)})"))

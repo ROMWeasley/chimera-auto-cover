@@ -7,6 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import scipy.signal
 import soundfile as sf
 from swift_f0 import SwiftF0
 
@@ -14,18 +15,26 @@ from chimera_cover.analyze import (
     AnalysisError,
     analyze_vocals,
     build_vocalise_song_ir,
+    compute_frame_rms_dbfs,
     detect_f0_streamed,
     estimate_body_mix,
+    estimate_noise_gate_dbfs,
     estimate_vibrato,
+    estimate_vocal_formants,
     extract_acoustic_controls,
     hz_to_midi,
     load_vocal_analysis,
+    median_filter_voiced_f0,
     midi_to_note_name,
     repair_octave_glitches,
     resample_f0_to_grid,
     resample_mono,
 )
 from chimera_cover.cli import main as cli_main
+from chimera_cover.pitch import (
+    estimate_body_mix as pitch_estimate_body_mix,
+    repair_octave_glitches as pitch_repair_octave_glitches,
+)
 from chimera_cover.render import render_song_ir
 
 
@@ -161,10 +170,18 @@ def test_acoustic_controls_dynamics_brightness_and_silence(tmp_path: Path) -> No
     _, p_soft, ten_soft, _, _ = extract_acoustic_controls(soft, sr, t_grid, f0_grid, voiced_grid)
     _, p_loud, ten_loud, _, _ = extract_acoustic_controls(loud, sr, t_grid, f0_grid, voiced_grid)
 
-    assert np.all((p_soft >= 0.0) & (p_soft <= 15.0))
-    assert np.all((p_loud >= 0.0) & (p_loud <= 15.0))
+    assert np.all((p_soft >= 0.0) & (p_soft <= 10.5))
+    assert np.all((p_loud >= 0.0) & (p_loud <= 10.5))
     assert float(np.median(p_loud[15:])) > float(np.median(p_soft[15:])) + 1.5
     assert float(np.median(ten_loud[15:])) > float(np.median(ten_soft[15:]))
+
+    # Dynamic vocal contour stays calibrated near CHIMERA's ~7.2 cmH2O sweet spot (<= 10.5).
+    amp_env = np.where(t < 0.25, 0.04, np.where(t < 0.55, 0.14, 0.35))
+    dyn_wave = (amp_env * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+    _, p_dyn, _, _, _ = extract_acoustic_controls(dyn_wave, sr, t_grid, f0_grid, voiced_grid)
+    active_dyn = p_dyn[p_dyn > 0.5]
+    assert 6.0 <= float(np.median(active_dyn)) <= 8.5
+    assert float(np.max(active_dyn)) <= 10.5
 
     # Harmonic-rich tone must have higher brightness than pure 220 Hz sine.
     bright_wave = np.zeros_like(t)
@@ -305,3 +322,123 @@ def test_cli_analyze_and_vocalise_ir(
     cap_q = capsys.readouterr()
     assert "analysis ->" in cap_q.out
     assert cap_q.err == ""
+
+
+def _synth_formant_vowel(
+    f0_hz: float,
+    formants_hz: list[float],
+    bws_hz: list[float],
+    *,
+    dur_sec: float = 1.2,
+    sr: int = 48_000,
+) -> np.ndarray:
+    """Synthesize a harmonic vowel through a 4-pole vocal-tract cascade."""
+    n = max(1, round(sr * dur_sec))
+    t = np.arange(n, dtype=np.float64) / sr
+    src = np.zeros(n, dtype=np.float64)
+    k = 1
+    while k * f0_hz < sr * 0.45:
+        src += (1.0 / (k ** 1.2)) * np.sin(2.0 * np.pi * k * f0_hz * t)
+        k += 1
+    sig = src
+    for freq, bw in zip(formants_hz, bws_hz, strict=True):
+        r = math.exp(-math.pi * bw / sr)
+        theta = 2.0 * math.pi * freq / sr
+        a = np.array([1.0, -2.0 * r * math.cos(theta), r * r])
+        b = np.array([1.0 - 2.0 * r * math.cos(theta) + r * r])
+        sig = scipy.signal.lfilter(b, a, sig)
+    peak = max(float(np.max(np.abs(sig))), 1e-9)
+    return (0.25 * sig / peak).astype(np.float32)
+
+
+def test_viterbi_multi_frame_octave_repair_and_bleed_gating() -> None:
+    assert pitch_repair_octave_glitches is repair_octave_glitches
+    assert pitch_estimate_body_mix is estimate_body_mix
+
+    # 80-frame baritone melody around 165 Hz with multi-frame +12 st and -12 st flips
+    # plus a genuine sustained high hook after a pause.
+    raw_ts = np.arange(80, dtype=np.float64) * 0.016
+    true_f0 = np.full(80, 165.0, dtype=np.float64)
+    true_f0[48:] = 330.0
+    confs = np.full(80, 0.92, dtype=np.float64)
+    confs[44:48] = 0.0  # pause before high hook
+
+    corrupted = true_f0.copy()
+    corrupted[8:18] *= 2.0   # 160 ms upper-octave flip
+    corrupted[24:30] *= 0.5  # 96 ms sub-octave flip
+    corrupted[56:62] *= 2.0  # 96 ms upper-octave flip inside sustained hook
+    voiced = confs >= 0.5
+
+    repaired = repair_octave_glitches(corrupted, voiced)
+    assert np.allclose(repaired[voiced], true_f0[voiced], rtol=0.02)
+
+    # Hampel 5-frame median removes 2-frame non-octave spikes while keeping vibrato intact.
+    t_vib = np.arange(80, dtype=np.float64) * 0.016
+    vib_hz = 220.0 * np.power(2.0, (25.0 * np.sin(2.0 * np.pi * 5.5 * t_vib)) / 1_200.0)
+    vib_spiked = vib_hz.copy()
+    vib_spiked[20:22] = 330.0
+    vib_clean = median_filter_voiced_f0(vib_spiked, np.ones(80, dtype=bool))
+    assert np.max(np.abs(np.log2(vib_clean / vib_hz))) < 0.05
+
+    # Low-level (-65 dBFS) pre-vocal bleed must be gated out even with high SwiftF0 confidence.
+    raw_ts_g = np.arange(0.0, 1.0, 0.016)
+    pitches_g = np.full_like(raw_ts_g, 294.0)
+    pitches_g[25:] = 165.0
+    confs_g = np.full_like(raw_ts_g, 0.90)
+    rms_g = np.full_like(raw_ts_g, -28.0)
+    rms_g[:15] = -65.0
+    rms_g[15:25] = -60.0
+    gate = estimate_noise_gate_dbfs(rms_g)
+    assert -59.0 <= gate <= -48.0
+
+    t_grid = np.arange(0.0, 0.96, 0.01)
+    f0_g, conf_g, voiced_g = resample_f0_to_grid(
+        raw_ts_g,
+        pitches_g,
+        confs_g,
+        t_grid,
+        fmin=65.0,
+        fmax=1_100.0,
+        confidence_threshold=0.5,
+        raw_rms_dbfs=rms_g,
+    )
+    assert not np.any(voiced_g[t_grid < 0.35])
+    assert np.all(f0_g[t_grid < 0.35] == 0.0)
+    assert np.all(conf_g[t_grid < 0.20] == 0.0)
+    assert np.median(f0_g[voiced_g]) == pytest.approx(165.0, rel=0.02)
+
+    # Frame RMS helper matches expected dBFS for a 0.25-amplitude sine.
+    sr = 48_000
+    t_s = np.arange(sr, dtype=np.float64) / sr
+    sine = (0.25 * np.sin(2.0 * np.pi * 220.0 * t_s)).astype(np.float32)
+    rms_vals = compute_frame_rms_dbfs(sine, sr, np.array([0.25, 0.50, 0.75]))
+    assert np.allclose(rms_vals, -15.05, atol=0.3)
+
+
+def test_formant_and_lower_register_body_mix() -> None:
+    sr = 48_000
+    ts = np.arange(0.08, 1.0, 0.01)
+    voiced = np.ones(ts.size, dtype=bool)
+
+    male_wav = _synth_formant_vowel(160.0, [730.0, 1_090.0, 2_440.0, 3_450.0], [70.0, 90.0, 120.0, 150.0], sr=sr)
+    f3_m, f4_m = estimate_vocal_formants(male_wav, sr, ts, np.full_like(ts, 160.0), voiced)
+    assert f3_m == pytest.approx(2_440.0, abs=150.0)
+    assert f4_m == pytest.approx(3_450.0, abs=180.0)
+
+    # Even with upper-register hook contamination in F0, male baritone formants + lower register stay male.
+    mixed_f0 = np.concatenate([np.full(60, 160.0), np.full(40, 320.0)])
+    body_male = estimate_body_mix(float(np.median(mixed_f0)), f0_hz=mixed_f0, f3_hz=f3_m, f4_hz=f4_m)
+    assert body_male.female < 0.35
+    assert body_male.child == 0.0
+
+    fem_wav = _synth_formant_vowel(255.0, [850.0, 1_220.0, 2_950.0, 4_050.0], [80.0, 100.0, 130.0, 160.0], sr=sr)
+    f3_f, f4_f = estimate_vocal_formants(fem_wav, sr, ts, np.full_like(ts, 255.0), voiced)
+    assert f3_f is not None and f3_f > 2_800.0
+    assert f4_f is not None and f4_f > 3_800.0
+    body_fem = estimate_body_mix(255.0, f0_hz=np.full_like(ts, 255.0), f3_hz=f3_f, f4_hz=f4_f)
+    assert body_fem.female > 0.75
+
+    # Pure sine without upper formants returns (None, None).
+    t = np.arange(sr, dtype=np.float64) / sr
+    pure_sine = (0.25 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+    assert estimate_vocal_formants(pure_sine, sr, ts[:40], np.full(40, 220.0), np.ones(40, dtype=bool)) == (None, None)

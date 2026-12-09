@@ -30,6 +30,7 @@ from chimera_cover.ir import (
     save_song_ir,
 )
 from chimera_cover.phonetics import CHIMERA_DIPHTHONGS, SUPPORTED_G2P_LANGUAGES
+from chimera_cover.pitch import FORMANT_SEMITONE_SCALE_EXP, estimate_body_mix
 
 # Neutral anatomical body presets kept constant per vocal stem to preserve .tele FDTD geometry.
 VOICE_PRESETS: dict[str, BodyMix] = {
@@ -495,8 +496,35 @@ def build_song_ir(
     bpm = cfg.bpm if cfg.bpm is not None else est_bpm
     downbeat_sec = cfg.downbeat_sec if cfg.downbeat_sec is not None else est_downbeat
 
+    frames = shift_frame_tracks(analysis.frames, cfg.semitones)
+    suggested_body = analysis.suggested_body
+    if cfg.voice_preset == "auto" and abs(cfg.semitones) > 1e-9:
+        pitch_ratio = 2.0 ** (cfg.semitones / 12.0)
+        formant_ratio = 2.0 ** (cfg.semitones * FORMANT_SEMITONE_SCALE_EXP)
+        shifted_median = (
+            analysis.f0_median_hz * pitch_ratio
+            if analysis.f0_median_hz is not None and analysis.f0_median_hz > 0.0
+            else None
+        )
+        shifted_f3 = (
+            analysis.formant_f3_hz * formant_ratio
+            if analysis.formant_f3_hz is not None and analysis.formant_f3_hz > 0.0
+            else None
+        )
+        shifted_f4 = (
+            analysis.formant_f4_hz * formant_ratio
+            if analysis.formant_f4_hz is not None and analysis.formant_f4_hz > 0.0
+            else None
+        )
+        suggested_body = estimate_body_mix(
+            shifted_median,
+            f0_hz=frames.f0_hz,
+            f3_hz=shifted_f3,
+            f4_hz=shifted_f4,
+        )
+
     body = resolve_voice_body(
-        analysis.suggested_body,
+        suggested_body,
         preset=cfg.voice_preset,
         female=cfg.female,
         child=cfg.child,
@@ -506,7 +534,6 @@ def build_song_ir(
         epilarynx=cfg.epilarynx,
         vibrato_rate=analysis.vibrato_rate_hz or 6.0,
     )
-    frames = shift_frame_tracks(analysis.frames, cfg.semitones)
 
     ir = SongIR(
         duration_sec=analysis.duration_sec,

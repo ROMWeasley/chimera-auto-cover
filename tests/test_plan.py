@@ -460,3 +460,35 @@ def test_cli_plan_and_render_song_integration(
         ]
     )
     assert rc_bad == 1
+
+
+def test_plan_reevaluates_auto_body_after_transposition() -> None:
+    n_frames = 200
+    low_analysis = _synthetic_analysis(
+        duration_sec=2.0,
+        f0_hz=[145.0] * n_frames,
+        suggested_body=BodyMix(female=0.0, child=0.0),
+    )
+    low_analysis.f0_median_hz = 145.0
+    low_analysis.formant_f3_hz = 2_450.0
+    low_analysis.formant_f4_hz = 3_450.0
+    alignment = LyricsAlignment(
+        source_path="synthetic_vocals.wav",
+        language="en",
+        model_id="wav2vec2-en",
+        duration_sec=2.0,
+        words=[_word("hello", 0.20, 0.80)],
+        mean_confidence=0.95,
+    )
+
+    # Zero transposition preserves analysis.suggested_body.
+    res_zero = build_song_ir(low_analysis, alignment, config=PlanConfig(voice_preset="auto", semitones=0.0))
+    assert res_zero.song_ir.voice.body == BodyMix(female=0.0, child=0.0)
+
+    # +12 semitones shifts 145 Hz -> 290 Hz, moving auto body mix into female register.
+    res_up = build_song_ir(low_analysis, alignment, config=PlanConfig(voice_preset="auto", semitones=12.0))
+    assert res_up.song_ir.voice.body.female > 0.65
+
+    # Explicit preset/override still wins over auto re-evaluation.
+    res_fixed = build_song_ir(low_analysis, alignment, config=PlanConfig(voice_preset="low", semitones=12.0))
+    assert res_fixed.song_ir.voice.body == BodyMix(female=0.0, child=0.0)

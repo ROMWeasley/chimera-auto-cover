@@ -11,13 +11,14 @@ import pytest
 import soundfile as sf
 
 from chimera_cover.cli import main as cli_main
-from chimera_cover.models import MODEL_REGISTRY, MdxNetParams, ModelSpec
+from chimera_cover.models import DEFAULT_DEREVERB_MODEL, DEFAULT_LEAD_MODEL, MODEL_REGISTRY, MdxNetParams, ModelError, ModelSpec
 from chimera_cover.separate import (
     SeparationError,
     compute_audio_stats,
     mdx_istft,
     mdx_stft,
     resample_stereo,
+    resolve_dereverb_model,
     run_mdx_onnx,
     separate_audio,
 )
@@ -422,3 +423,219 @@ def test_cli_separate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert rc == 0
     assert (work / "vocals.wav").is_file()
     assert (work / "instrumental.wav").is_file()
+
+
+def test_separate_lead_isolation_and_auto_dereverb(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cache_dir = tmp_path / "chain_models"
+    params = MdxNetParams(
+        sample_rate=44_100,
+        n_fft=512,
+        hop_length=128,
+        dim_f=256,
+        dim_t=16,
+        compensate=1.0,
+    )
+    _register_synthetic_model(
+        monkeypatch,
+        cache_dir,
+        model_id="chain-vocal",
+        filename="chain_vocal.onnx",
+        stage="separate",
+        scale=0.6,
+        params=params,
+    )
+    lead_backing_params = MdxNetParams(
+        sample_rate=44_100,
+        n_fft=512,
+        hop_length=128,
+        dim_f=256,
+        dim_t=16,
+        compensate=1.0,
+        primary_stem="backing",
+        secondary_stem="lead_vocals",
+    )
+    _register_synthetic_model(
+        monkeypatch,
+        cache_dir,
+        model_id=DEFAULT_LEAD_MODEL,
+        filename="chain_lead_backing.onnx",
+        stage="lead",
+        scale=0.25,
+        params=lead_backing_params,
+    )
+    lead_direct_params = MdxNetParams(
+        sample_rate=44_100,
+        n_fft=512,
+        hop_length=128,
+        dim_f=256,
+        dim_t=16,
+        compensate=1.0,
+        primary_stem="lead_vocals",
+        secondary_stem="backing",
+    )
+    _register_synthetic_model(
+        monkeypatch,
+        cache_dir,
+        model_id="lead-direct",
+        filename="chain_lead_direct.onnx",
+        stage="lead",
+        scale=0.75,
+        params=lead_direct_params,
+    )
+
+    # Missing default dereverb resolves to None; corrupt default raises ModelError.
+    assert resolve_dereverb_model("auto", models_dir=cache_dir) is None
+    reverb_params = MdxNetParams(
+        sample_rate=44_100,
+        n_fft=512,
+        hop_length=128,
+        dim_f=256,
+        dim_t=16,
+        compensate=1.0,
+        primary_stem="reverb",
+        secondary_stem="dry_vocals",
+    )
+    dereverb_path = _register_synthetic_model(
+        monkeypatch,
+        cache_dir,
+        model_id=DEFAULT_DEREVERB_MODEL,
+        filename="chain_reverb.onnx",
+        stage="dereverb",
+        scale=0.2,
+        params=reverb_params,
+    )
+    assert resolve_dereverb_model("auto", models_dir=cache_dir) == DEFAULT_DEREVERB_MODEL
+
+    sr = 48_000
+    n_samples = 12_000
+    t = np.arange(n_samples, dtype=np.float32) / sr
+    stereo = np.vstack(
+        [
+            0.3 * np.sin(2.0 * np.pi * 330.0 * t),
+            0.2 * np.sin(2.0 * np.pi * 550.0 * t),
+        ]
+    ).astype(np.float32)
+    wav = tmp_path / "mix.wav"
+    sf.write(wav, stereo.T, sr, subtype="FLOAT")
+
+    # Separate + auto dereverb (0.8x) + lead (0.75x).
+    res = separate_audio(
+        wav,
+        tmp_path / "work_chain",
+        model_id="chain-vocal",
+        lead_model_id=DEFAULT_LEAD_MODEL,
+        dereverb_model_id="auto",
+        models_dir=cache_dir,
+        num_threads=1,
+    )
+    assert res.lead_model_id == DEFAULT_LEAD_MODEL
+    assert res.dereverb_model_id == DEFAULT_DEREVERB_MODEL
+    assert res.lead_fallback_reason is None
+    assert res.vocals_backing_path is not None and res.vocals_backing_path.is_file()
+    assert res.vocals_wet_path is not None and res.vocals_wet_path.is_file()
+    backing, _ = sf.read(res.vocals_backing_path, dtype="float32", always_2d=True)
+    wet, _ = sf.read(res.vocals_wet_path, dtype="float32", always_2d=True)
+    dry, _ = sf.read(res.vocals_path, dtype="float32", always_2d=True)
+    # wet = 0.6; after dereverb = 0.6 * 0.8 = 0.48; backing = 0.48 * 0.25 = 0.12; final = 0.48 * 0.75 = 0.36.
+    assert np.max(np.abs(wet[1000:-1000].T - 0.60 * stereo[:, 1000:-1000])) < 5e-3
+    assert np.max(np.abs(backing[1000:-1000].T - 0.12 * stereo[:, 1000:-1000])) < 5e-3
+    assert np.max(np.abs(dry[1000:-1000].T - 0.36 * stereo[:, 1000:-1000])) < 5e-3
+
+    # Collapsing lead model (95% stripped into backing -> -26 dB) triggers safe fallback by default.
+    _register_synthetic_model(
+        monkeypatch,
+        cache_dir,
+        model_id="lead-collapse",
+        filename="chain_lead_collapse.onnx",
+        stage="lead",
+        scale=0.95,
+        params=lead_backing_params,
+    )
+    res_fb = separate_audio(
+        wav,
+        tmp_path / "work_collapse_fb",
+        model_id="chain-vocal",
+        lead_model_id="lead-collapse",
+        models_dir=cache_dir,
+        num_threads=1,
+    )
+    assert res_fb.lead_fallback_reason is not None
+    assert res_fb.vocals_backing_path is None
+    kept_voc, _ = sf.read(res_fb.vocals_path, dtype="float32", always_2d=True)
+    assert np.max(np.abs(kept_voc[1000:-1000].T - 0.60 * stereo[:, 1000:-1000])) < 5e-3
+
+    res_nofb = separate_audio(
+        wav,
+        tmp_path / "work_collapse_nofb",
+        model_id="chain-vocal",
+        lead_model_id="lead-collapse",
+        lead_fallback=False,
+        models_dir=cache_dir,
+        num_threads=1,
+    )
+    assert res_nofb.lead_fallback_reason is None
+    assert res_nofb.vocals_backing_path is not None and res_nofb.vocals_backing_path.is_file()
+    forced_voc, _ = sf.read(res_nofb.vocals_path, dtype="float32", always_2d=True)
+    assert np.max(np.abs(forced_voc[1000:-1000].T - 0.03 * stereo[:, 1000:-1000])) < 5e-3
+
+    # Direct primary_stem='lead_vocals' yields matching lead/backing stems.
+    res_direct = separate_audio(
+        wav,
+        tmp_path / "work_direct",
+        model_id="chain-vocal",
+        lead_model_id="lead-direct",
+        models_dir=cache_dir,
+        num_threads=1,
+    )
+    assert res_direct.vocals_backing_path is not None
+    lead_d, _ = sf.read(res_direct.vocals_path, dtype="float32", always_2d=True)
+    back_d, _ = sf.read(res_direct.vocals_backing_path, dtype="float32", always_2d=True)
+    assert np.max(np.abs(lead_d[1000:-1000].T - 0.45 * stereo[:, 1000:-1000])) < 5e-3
+    assert np.max(np.abs(back_d[1000:-1000].T - 0.15 * stereo[:, 1000:-1000])) < 5e-3
+
+    # CLI --lead-only auto-enables installed dereverb; --no-dereverb disables it.
+    rc_auto = cli_main(
+        [
+            "separate",
+            str(wav),
+            str(tmp_path / "cli_lead_auto"),
+            "--model",
+            "chain-vocal",
+            "--lead-only",
+            "--models-dir",
+            str(cache_dir),
+            "--no-color",
+        ]
+    )
+    assert rc_auto == 0
+    out_auto = capsys.readouterr().out
+    assert DEFAULT_LEAD_MODEL in out_auto
+    assert DEFAULT_DEREVERB_MODEL in out_auto
+    assert "Vocals (backing)" in out_auto
+    assert (tmp_path / "cli_lead_auto" / "vocals_backing.wav").is_file()
+    assert (tmp_path / "cli_lead_auto" / "vocals_wet.wav").is_file()
+
+    rc_no_dr = cli_main(
+        [
+            "separate",
+            str(wav),
+            str(tmp_path / "cli_no_dr"),
+            "--model",
+            "chain-vocal",
+            "--no-dereverb",
+            "--models-dir",
+            str(cache_dir),
+            "--quiet",
+        ]
+    )
+    assert rc_no_dr == 0
+    assert not (tmp_path / "cli_no_dr" / "vocals_wet.wav").exists()
+
+    # Corrupt installed dereverb fails loudly instead of silently skipping.
+    dereverb_path.write_bytes(b"corrupt")
+    with pytest.raises(ModelError, match="corrupt"):
+        resolve_dereverb_model("auto", models_dir=cache_dir)

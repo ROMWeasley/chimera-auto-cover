@@ -45,40 +45,45 @@ from chimera_cover.ir import (
     _require_unit,
 )
 
+from chimera_cover.pitch import (
+    DEFAULT_CONFIDENCE_THRESHOLD,
+    DEFAULT_FMAX_HZ,
+    DEFAULT_FMIN_HZ,
+    MICRO_GAP_MAX_SEC,
+    clean_raw_f0_track,
+    compute_frame_rms_dbfs,
+    estimate_body_mix,
+    estimate_noise_gate_dbfs,
+    estimate_vibrato,
+    estimate_vocal_formants,
+    hz_to_midi,
+    median_filter_voiced_f0,
+    midi_to_note_name,
+    repair_octave_glitches,
+    resample_f0_to_grid,
+)
+
 ANALYSIS_SCHEMA_VERSION = 1
-DEFAULT_FMIN_HZ = 65.0
-DEFAULT_FMAX_HZ = 1_100.0
-DEFAULT_CONFIDENCE_THRESHOLD = 0.5
-MICRO_GAP_MAX_SEC = 0.06
 STREAM_CHUNK_SEC = 10.0
 
-_NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+ACTIVE_PRESSURE_MIN_CMH2O = 5.2
+ACTIVE_PRESSURE_SPAN_CMH2O = 5.0
+PRESSURE_CURVE_GAMMA = 1.2
+PRESSURE_CLIP_MAX_CMH2O = 10.5
+ABS_RMS_LO_DBFS = -46.0
+ABS_RMS_HI_DBFS = -6.0
+DYNAMIC_MIN_SPAN_DB = 6.0
+PRESSURE_ABS_WEIGHT = 0.35
+PRESSURE_REL_WEIGHT = 0.65
+ENV_ATTACK_TAU_SEC = 0.020
+ENV_RELEASE_TAU_SEC = 0.070
+DEFAULT_TENSION = 0.55
+DEFAULT_BRIGHTNESS = 0.25
+DEFAULT_BREATHINESS = 0.15
 
 
 class AnalysisError(RuntimeError):
     """Raised when vocal analysis input validation, F0 detection, or I/O fails."""
-
-
-def hz_to_midi(hz: float) -> float:
-    """Convert frequency in Hz to fractional MIDI note number."""
-    val = _require_pos(hz, "hz")
-    return 69.0 + 12.0 * math.log2(val / 440.0)
-
-
-def midi_to_note_name(midi: float) -> str:
-    """Format a MIDI note number as the nearest pitch name (e.g. A4, C#3)."""
-    val = _require_finite(midi, "midi")
-    nearest = round(val)
-    octave = nearest // 12 - 1
-    return f"{_NOTE_NAMES[nearest % 12]}{octave}"
-
-
-def estimate_body_mix(median_f0_hz: float | None) -> BodyMix:
-    """Estimate neutral anatomical BodyMix from median singing F0."""
-    if median_f0_hz is None or not math.isfinite(median_f0_hz) or median_f0_hz <= 0.0:
-        return BodyMix(female=0.0, child=0.0)
-    female = max(0.0, min(1.0, (median_f0_hz - 155.0) / (235.0 - 155.0)))
-    return BodyMix(female=round(female, 3), child=0.0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +146,8 @@ class VocalAnalysis:
     f0_p90_hz: float | None = None
     vibrato_rate_hz: float | None = None
     vibrato_depth_cents: float | None = None
+    formant_f3_hz: float | None = None
+    formant_f4_hz: float | None = None
     suggested_body: BodyMix = field(default_factory=BodyMix)
     notes: list[DetectedNote] = field(default_factory=list)
     frames: FrameTracks = field(default_factory=FrameTracks)
@@ -174,6 +181,8 @@ class VocalAnalysis:
             ("f0_p90_hz", self.f0_p90_hz),
             ("vibrato_rate_hz", self.vibrato_rate_hz),
             ("vibrato_depth_cents", self.vibrato_depth_cents),
+            ("formant_f3_hz", self.formant_f3_hz),
+            ("formant_f4_hz", self.formant_f4_hz),
         ):
             if val is not None:
                 _require_pos(val, name)
@@ -214,6 +223,8 @@ class VocalAnalysis:
             "vibrato_depth_cents": (
                 round(self.vibrato_depth_cents, 1) if self.vibrato_depth_cents is not None else None
             ),
+            "formant_f3_hz": round(self.formant_f3_hz, 1) if self.formant_f3_hz is not None else None,
+            "formant_f4_hz": round(self.formant_f4_hz, 1) if self.formant_f4_hz is not None else None,
             "suggested_body": self.suggested_body.to_dict(),
             "notes": [n.to_dict() for n in self.notes],
             "frames": {k: v for k, v in frames_dict.items() if v is not None},
@@ -242,6 +253,8 @@ class VocalAnalysis:
             f0_p90_hz=data.get("f0_p90_hz"),
             vibrato_rate_hz=data.get("vibrato_rate_hz"),
             vibrato_depth_cents=data.get("vibrato_depth_cents"),
+            formant_f3_hz=data.get("formant_f3_hz"),
+            formant_f4_hz=data.get("formant_f4_hz"),
             suggested_body=suggested_body,
             notes=[DetectedNote.from_dict(n) for n in data.get("notes", [])],
             frames=frames,
@@ -333,84 +346,6 @@ def detect_f0_streamed(
     return concat_pitch_results(parts)
 
 
-def repair_octave_glitches(pitch_hz: np.ndarray, voiced: np.ndarray) -> np.ndarray:
-    """Repair isolated single-frame octave jumps when neighbors agree within 3 semitones."""
-    repaired = np.array(pitch_hz, dtype=np.float64, copy=True)
-    n = len(repaired)
-    if n < 3:
-        return repaired
-
-    safe = np.where(voiced & np.isfinite(repaired) & (repaired > 0.0), repaired, 1.0)
-    log2_f0 = np.log2(safe)
-    for i in range(1, n - 1):
-        if not (voiced[i - 1] and voiced[i] and voiced[i + 1]):
-            continue
-        nbr_diff = abs(log2_f0[i - 1] - log2_f0[i + 1])
-        nbr_mean = 0.5 * (log2_f0[i - 1] + log2_f0[i + 1])
-        if nbr_diff <= 0.25 and abs(log2_f0[i] - nbr_mean) > 0.75:
-            repaired[i] = 2.0 ** nbr_mean
-    return repaired
-
-
-def resample_f0_to_grid(
-    raw_ts: np.ndarray,
-    raw_pitch: np.ndarray,
-    raw_conf: np.ndarray,
-    t_grid: np.ndarray,
-    *,
-    fmin: float,
-    fmax: float,
-    confidence_threshold: float,
-    max_gap_sec: float = MICRO_GAP_MAX_SEC,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Interpolate raw SwiftF0 detections onto a uniform control grid in log2-F0 space."""
-    n_grid = len(t_grid)
-    if n_grid == 0 or len(raw_ts) == 0:
-        return (
-            np.zeros(n_grid, dtype=np.float64),
-            np.zeros(n_grid, dtype=np.float64),
-            np.zeros(n_grid, dtype=bool),
-        )
-
-    conf_clamped = np.clip(np.asarray(raw_conf, dtype=np.float64), 0.0, 1.0)
-    conf_grid = np.clip(np.interp(t_grid, raw_ts, conf_clamped, left=0.0, right=0.0), 0.0, 1.0)
-
-    raw_voiced = (
-        (conf_clamped >= confidence_threshold)
-        & np.isfinite(raw_pitch)
-        & (raw_pitch >= fmin)
-        & (raw_pitch <= fmax)
-    )
-    if not np.any(raw_voiced):
-        return np.zeros(n_grid, dtype=np.float64), conf_grid, np.zeros(n_grid, dtype=bool)
-
-    repaired_raw = repair_octave_glitches(raw_pitch, raw_voiced)
-    voiced_ts = raw_ts[raw_voiced]
-    voiced_log2 = np.log2(repaired_raw[raw_voiced])
-
-    first_t = voiced_ts[0] - 0.5 * SWIFT_F0_FRAME_PERIOD
-    last_t = voiced_ts[-1] + 0.5 * SWIFT_F0_FRAME_PERIOD
-    voiced_grid = (conf_grid >= confidence_threshold) & (t_grid >= first_t) & (t_grid <= last_t)
-
-    # Bridge brief unvoiced interior gaps (e.g. unvoiced plosive closures <= 60 ms).
-    if n_grid >= 3 and max_gap_sec > 0.0:
-        hop_sec = float(t_grid[1] - t_grid[0]) if n_grid > 1 else 0.01
-        true_idx = np.flatnonzero(voiced_grid)
-        if len(true_idx) >= 2:
-            for a, b in zip(true_idx[:-1], true_idx[1:]):
-                gap_frames = b - a - 1
-                if 0 < gap_frames and (gap_frames * hop_sec) <= max_gap_sec + 1e-9:
-                    voiced_grid[a + 1 : b] = True
-
-    f0_grid = np.zeros(n_grid, dtype=np.float64)
-    if np.any(voiced_grid):
-        interp_log2 = np.interp(t_grid[voiced_grid], voiced_ts, voiced_log2)
-        f0_vals = np.power(2.0, interp_log2)
-        f0_grid[voiced_grid] = np.clip(f0_vals, fmin, fmax)
-
-    return f0_grid, conf_grid, voiced_grid
-
-
 def _asymmetric_smooth(values: np.ndarray, hop_sec: float, attack_tau: float, release_tau: float) -> np.ndarray:
     out = np.empty_like(values, dtype=np.float64)
     if values.size == 0:
@@ -484,30 +419,39 @@ def extract_acoustic_controls(
             flat_raw[start:end] = np.where(has_hi, wiener, 0.0)
 
     rms_dbfs = np.maximum(-120.0, 20.0 * np.log10(np.maximum(rms_lin, 1e-6)))
-    active = (rms_dbfs > -55.0) & (voiced_grid | (rms_dbfs > -42.0))
+    gate_dbfs = estimate_noise_gate_dbfs(rms_dbfs)
+    unvoiced_active_dbfs = max(gate_dbfs + 10.0, -42.0)
+    active = (rms_dbfs > gate_dbfs) & (voiced_grid | (rms_dbfs > unvoiced_active_dbfs))
 
     if not np.any(active):
         pressure_cmh2o = np.zeros(n_grid, dtype=np.float64)
-        tension = np.full(n_grid, 0.55, dtype=np.float64)
-        brightness = np.full(n_grid, 0.25, dtype=np.float64)
-        breathiness = np.full(n_grid, 0.15, dtype=np.float64)
+        tension = np.full(n_grid, DEFAULT_TENSION, dtype=np.float64)
+        brightness = np.full(n_grid, DEFAULT_BRIGHTNESS, dtype=np.float64)
+        breathiness = np.full(n_grid, DEFAULT_BREATHINESS, dtype=np.float64)
         return rms_dbfs, pressure_cmh2o, tension, brightness, breathiness
 
-    # Hybrid absolute + adaptive dynamic range keeps steady tones near ~9 cmH2O
-    # while preserving relative loudness differences across soft and loud passages.
-    abs_norm = np.clip((rms_dbfs - (-45.0)) / ((-6.0) - (-45.0)), 0.0, 1.0)
+    # Calibrate active pressure around CHIMERA's ~7.2 cmH2O vocal-fold sweet spot without
+    # slamming the internal -2.5 dBFS limiter while keeping soft/loud dynamic expression.
+    abs_norm = np.clip((rms_dbfs - ABS_RMS_LO_DBFS) / (ABS_RMS_HI_DBFS - ABS_RMS_LO_DBFS), 0.0, 1.0)
     db_lo = float(np.percentile(rms_dbfs[active], 10))
     db_hi = float(np.percentile(rms_dbfs[active], 95))
-    if (db_hi - db_lo) >= 6.0:
-        rel_floor = db_lo - 3.0
-        rel_norm = np.clip((rms_dbfs - rel_floor) / max(db_hi - rel_floor, 6.0), 0.0, 1.0)
-        env_raw = 0.55 * abs_norm + 0.45 * rel_norm
+    if (db_hi - db_lo) >= DYNAMIC_MIN_SPAN_DB:
+        rel_norm = np.clip((rms_dbfs - db_lo) / max(db_hi - db_lo, DYNAMIC_MIN_SPAN_DB), 0.0, 1.0)
+        env_raw = PRESSURE_ABS_WEIGHT * abs_norm + PRESSURE_REL_WEIGHT * rel_norm
     else:
         env_raw = abs_norm
 
-    env_smooth = _asymmetric_smooth(env_raw, hop_sec, attack_tau=0.020, release_tau=0.070)
-    pressure_target = np.where(rms_dbfs > -55.0, 4.5 + 8.5 * env_smooth, 0.0)
-    pressure_cmh2o = np.clip(_asymmetric_smooth(pressure_target, hop_sec, attack_tau=0.020, release_tau=0.070), 0.0, 15.0)
+    env_smooth = _asymmetric_smooth(env_raw, hop_sec, attack_tau=ENV_ATTACK_TAU_SEC, release_tau=ENV_RELEASE_TAU_SEC)
+    pressure_curve = ACTIVE_PRESSURE_MIN_CMH2O + ACTIVE_PRESSURE_SPAN_CMH2O * np.power(
+        np.clip(env_smooth, 0.0, 1.0),
+        PRESSURE_CURVE_GAMMA,
+    )
+    pressure_target = np.where(rms_dbfs > gate_dbfs, pressure_curve, 0.0)
+    pressure_cmh2o = np.clip(
+        _asymmetric_smooth(pressure_target, hop_sec, attack_tau=ENV_ATTACK_TAU_SEC, release_tau=ENV_RELEASE_TAU_SEC),
+        0.0,
+        PRESSURE_CLIP_MAX_CMH2O,
+    )
 
     # Pitch height normalized on voiced frames for vocal tension modulation.
     pitch_norm = np.full(n_grid, 0.5, dtype=np.float64)
@@ -523,92 +467,14 @@ def extract_acoustic_controls(
     tension_raw = 0.42 + 0.30 * (0.65 * env_smooth + 0.35 * pitch_norm)
     tension = np.clip(_asymmetric_smooth(tension_raw, hop_sec, attack_tau=0.060, release_tau=0.060), 0.42, 0.72)
 
-    brightness_raw = np.where(rms_dbfs > -55.0, bright_raw, 0.25)
+    brightness_raw = np.where(rms_dbfs > gate_dbfs, bright_raw, DEFAULT_BRIGHTNESS)
     brightness = np.clip(_asymmetric_smooth(brightness_raw, hop_sec, attack_tau=0.050, release_tau=0.050), 0.15, 0.55)
 
-    soft_factor = np.where(rms_dbfs > -55.0, 1.0 - env_smooth, 0.0)
+    soft_factor = np.where(rms_dbfs > gate_dbfs, 1.0 - env_smooth, 0.0)
     breath_raw = 0.08 + 0.30 * (0.70 * flat_raw + 0.30 * soft_factor)
     breathiness = np.clip(_asymmetric_smooth(breath_raw, hop_sec, attack_tau=0.060, release_tau=0.060), 0.08, 0.38)
 
     return rms_dbfs, pressure_cmh2o, tension, brightness, breathiness
-
-
-def estimate_vibrato(
-    f0_grid: np.ndarray,
-    voiced_grid: np.ndarray,
-    hop_sec: float,
-) -> tuple[float | None, float | None]:
-    """Detect sustained singing vibrato rate (4-8 Hz) and peak deviation (cents)."""
-    if len(f0_grid) == 0 or not np.any(voiced_grid) or hop_sec <= 0.0:
-        return None, None
-
-    min_frames = max(32, int(round(0.45 / hop_sec)))
-    fs_ctrl = 1.0 / hop_sec
-
-    # Find contiguous voiced segments.
-    padded = np.concatenate(([False], voiced_grid, [False]))
-    diff = np.diff(padded.astype(np.int8))
-    starts = np.flatnonzero(diff == 1)
-    ends = np.flatnonzero(diff == -1)
-
-    rates: list[float] = []
-    depths: list[float] = []
-    weights: list[float] = []
-
-    for start, end in zip(starts, ends):
-        start_i = int(start)
-        end_i = int(end)
-        length = end_i - start_i
-        if length < min_frames:
-            continue
-        f0_seg = f0_grid[start_i:end_i]
-        if np.any(f0_seg <= 0.0):
-            continue
-
-        cents = 1_200.0 * np.log2(f0_seg / np.median(f0_seg))
-        t_seg = np.arange(length, dtype=np.float64) * hop_sec
-        slope, intercept = np.polyfit(t_seg, cents, 1)
-        detrended = cents - (slope * t_seg + intercept)
-
-        # Skip fast melodic passages or glissandi that exceed plausible vibrato excursion.
-        if float(np.std(detrended)) > 120.0:
-            continue
-
-        win = scipy.signal.windows.hann(length, sym=False)
-        win_sum = float(np.sum(win))
-        if win_sum <= 0.0:
-            continue
-        n_fft = max(256, 1 << (length - 1).bit_length() + 2)
-        spec = np.abs(np.fft.rfft(detrended * win, n=n_fft))
-        freqs = np.fft.rfftfreq(n_fft, d=hop_sec)
-
-        vib_mask = (freqs >= 4.0) & (freqs <= 8.0)
-        bg_mask = ((freqs >= 1.5) & (freqs < 4.0)) | ((freqs > 8.0) & (freqs <= 12.0))
-        if not np.any(vib_mask) or not np.any(bg_mask):
-            continue
-
-        vib_mags = spec[vib_mask]
-        vib_freqs = freqs[vib_mask]
-        peak_i = int(np.argmax(vib_mags))
-        peak_mag = float(vib_mags[peak_i])
-        peak_freq = float(vib_freqs[peak_i])
-        amp_cents = 2.0 * peak_mag / win_sum
-
-        bg_power = float(np.median(spec[bg_mask] ** 2)) + 1e-12
-        peak_power = peak_mag ** 2
-        if 10.0 <= amp_cents <= 150.0 and peak_power > 4.0 * bg_power and 4.0 <= peak_freq <= 8.0 and peak_freq < 0.45 * fs_ctrl:
-            rates.append(peak_freq)
-            depths.append(amp_cents)
-            weights.append(float(length))
-
-    if not rates:
-        return None, None
-
-    w_arr = np.asarray(weights, dtype=np.float64)
-    total_w = float(np.sum(w_arr))
-    rate_hz = float(np.sum(np.asarray(rates) * w_arr) / total_w)
-    depth_cents = float(np.sum(np.asarray(depths) * w_arr) / total_w)
-    return rate_hz, depth_cents
 
 
 def build_vocalise_song_ir(
@@ -773,6 +639,19 @@ def analyze_vocals(
     hop_sec = hop_samples / target_sample_rate
     t_grid = np.arange(n_grid, dtype=np.float64) * hop_sec
 
+    raw_rms_dbfs = compute_frame_rms_dbfs(mono, orig_sr, pitch_res.timestamps)
+    noise_gate_dbfs = estimate_noise_gate_dbfs(raw_rms_dbfs)
+    cleaned_raw_pitch, gated_raw_conf, _ = clean_raw_f0_track(
+        pitch_res.timestamps,
+        pitch_res.pitch_hz,
+        pitch_res.confidence,
+        fmin=float(fmin),
+        fmax=float(fmax),
+        confidence_threshold=float(confidence_threshold),
+        raw_rms_dbfs=raw_rms_dbfs,
+        noise_gate_dbfs=noise_gate_dbfs,
+    )
+
     f0_grid, conf_grid, voiced_grid = resample_f0_to_grid(
         pitch_res.timestamps,
         pitch_res.pitch_hz,
@@ -781,17 +660,34 @@ def analyze_vocals(
         fmin=float(fmin),
         fmax=float(fmax),
         confidence_threshold=float(confidence_threshold),
+        raw_rms_dbfs=raw_rms_dbfs,
+        noise_gate_dbfs=noise_gate_dbfs,
     )
 
     rms_dbfs, pressure_cmh2o, tension, brightness, breathiness = extract_acoustic_controls(
         mono, orig_sr, t_grid, f0_grid, voiced_grid
+    )
+    formant_f3, formant_f4 = estimate_vocal_formants(
+        mono,
+        orig_sr,
+        t_grid,
+        f0_grid,
+        voiced_grid,
+        confidence=conf_grid,
+        rms_dbfs=rms_dbfs,
     )
     del mono
 
     _emit_stage("notes", "Segmenting musical notes and estimating vibrato")
     detected_notes: list[DetectedNote] = []
     if len(pitch_res.timestamps) > 0:
-        for raw_note in segment_notes(pitch_res, pitch_hold_ms=80.0):
+        cleaned_pitch_res = PitchResult(
+            timestamps=pitch_res.timestamps,
+            pitch_hz=cleaned_raw_pitch,
+            confidence=gated_raw_conf,
+            loudness_db=pitch_res.loudness_db,
+        )
+        for raw_note in segment_notes(cleaned_pitch_res, pitch_hold_ms=80.0):
             if raw_note.end > raw_note.start + 0.03 and raw_note.pitch_hz > 0.0:
                 detected_notes.append(
                     DetectedNote(
@@ -828,7 +724,14 @@ def analyze_vocals(
         f0_p90_hz=f0_p90,
         vibrato_rate_hz=vib_rate,
         vibrato_depth_cents=vib_depth,
-        suggested_body=estimate_body_mix(f0_median),
+        formant_f3_hz=formant_f3,
+        formant_f4_hz=formant_f4,
+        suggested_body=estimate_body_mix(
+            f0_median,
+            f0_hz=f0_grid,
+            f3_hz=formant_f3,
+            f4_hz=formant_f4,
+        ),
         notes=detected_notes,
         frames=FrameTracks(
             hop_samples=hop_samples,
