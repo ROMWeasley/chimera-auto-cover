@@ -8,12 +8,13 @@ import math
 import struct
 import sys
 import time
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import soundfile as sf
 
 from chimera_cover import __version__
-from chimera_cover.align import AlignmentError, align_lyrics, load_lyrics_file
+from chimera_cover.align import AlignmentError, AlignmentWindow, align_lyrics, load_lyrics_file
 from chimera_cover.analyze import (
     DEFAULT_CONFIDENCE_THRESHOLD,
     DEFAULT_FMAX_HZ,
@@ -31,6 +32,7 @@ from chimera_cover.models import (
     DEFAULT_ASR_MODEL,
     DEFAULT_DEREVERB_MODEL,
     DEFAULT_LEAD_MODEL,
+    DEFAULT_VAD_MODEL,
     DEFAULT_VOCAL_MODEL,
     ModelError,
     default_models_dir,
@@ -199,6 +201,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--model",
         default=DEFAULT_ASR_MODEL,
         help=f"Registered Whisper ASR model ID (default: {DEFAULT_ASR_MODEL})",
+    )
+    trans_p.add_argument(
+        "--vad-model",
+        default=None,
+        help=f"Optional VAD model ID for chunking (default: auto-use {DEFAULT_VAD_MODEL} if installed)",
+    )
+    trans_p.add_argument(
+        "--no-vad",
+        action="store_true",
+        help="Disable Silero VAD chunking and fall back to RMS energy gating",
     )
     trans_p.add_argument("--models-dir", type=Path, default=None, help="Override local model cache directory")
     trans_p.add_argument("--threads", type=int, default=2, help="PyTorch CPU intra-op threads (1-4)")
@@ -508,6 +520,17 @@ def _handle_models(args: argparse.Namespace, ui: TerminalUI) -> int:
                 if spec.asr.repo_id:
                     rev_short = spec.asr.revision[:12] if spec.asr.revision else "pinned"
                     detail_rows.append(("Repo", f"{spec.asr.repo_id} @ {rev_short}"))
+            elif spec.vad is not None:
+                detail_rows.append(("File", spec.filename))
+                detail_rows.append(
+                    (
+                        "VAD params",
+                        f"{format_hz(spec.vad.sample_rate)}, window={spec.vad.window_samples} samples, ONNX",
+                    )
+                )
+                if spec.vad.repo_id:
+                    rev_short = spec.vad.revision[:12] if spec.vad.revision else "pinned"
+                    detail_rows.append(("Repo", f"{spec.vad.repo_id} @ {rev_short}"))
             elif spec.lexicon is not None:
                 # Plain text pronunciation lexicons are single verified files rather than bundles.
                 detail_rows.append(("File", spec.filename))
@@ -906,6 +929,7 @@ def _run_align_step(
     model_id: str | None,
     models_dir: Path | None,
     threads: int,
+    windows: Sequence[AlignmentWindow] | None = None,
 ) -> int:
     model_label = model_id or DEFAULT_ALIGN_MODELS[language]
     active_bar: ProgressBar | None = None
@@ -943,6 +967,7 @@ def _run_align_step(
             language=language,
             model_id=model_id,
             models_dir=models_dir,
+            windows=windows,
             num_threads=threads,
             on_stage=_on_stage,
             on_progress=_on_progress,
@@ -959,9 +984,12 @@ def _run_align_step(
         return 0
 
     n_lines = len({w.line_index for w in alignment.words})
+    diag = alignment.diagnostics
+    mode_label = "anchored" if (diag is not None and diag.windowed) else "global"
     rows: list[tuple[str, object]] = [
         ("Language", alignment.language),
         ("Model", alignment.model_id),
+        ("Mode", mode_label),
         (
             "Duration",
             f"{format_duration(alignment.duration_sec)} ({alignment.frame_duration_sec * 1000.0:.1f} ms/frame)",
@@ -969,6 +997,8 @@ def _run_align_step(
         ("Words", f"{len(alignment.words)} words across {n_lines} lines"),
         ("Mean conf", f"{alignment.mean_confidence * 100.0:.1f}%"),
     ]
+    if diag is not None and diag.active_frame_coverage is not None:
+        rows.append(("Coverage", f"{diag.active_frame_coverage * 100.0:.1f}% of active vocal frames"))
     if alignment.words:
         rows.append(("Span", f"{alignment.words[0].start_sec:.2f}s - {alignment.words[-1].end_sec:.2f}s"))
     if out_json is not None:
@@ -980,6 +1010,9 @@ def _run_align_step(
 
     ui.section("Lyrics Alignment")
     ui.kv_block(rows)
+    if diag is not None:
+        for warning in diag.warnings:
+            ui.warn(warning)
     return 0
 
 
@@ -1026,11 +1059,13 @@ def _handle_transcribe(args: argparse.Namespace, ui: TerminalUI) -> int:
                 _close_bar()
 
     try:
+        vad_choice = None if args.no_vad else (args.vad_model or "auto")
         res = transcribe_vocals(
             args.input_wav,
             args.work_dir,
             language=args.lang,
             model_id=args.model,
+            vad_model=vad_choice,
             models_dir=args.models_dir,
             num_threads=args.threads,
             on_stage=_on_stage,
@@ -1087,6 +1122,11 @@ def _handle_transcribe(args: argparse.Namespace, ui: TerminalUI) -> int:
                 "cannot auto-align: detected language is not 'en' or 'de'; pass --lang en|de"
             )
         if tr.text.strip():
+            anchor_windows = (
+                [AlignmentWindow(s.text, s.start_sec, s.end_sec) for s in tr.segments]
+                if tr.segments
+                else None
+            )
             return _run_align_step(
                 ui,
                 input_wav=args.input_wav,
@@ -1096,6 +1136,7 @@ def _handle_transcribe(args: argparse.Namespace, ui: TerminalUI) -> int:
                 model_id=args.align_model,
                 models_dir=args.models_dir,
                 threads=args.threads,
+                windows=anchor_windows,
             )
         ui.step("No transcribed lyrics to align; skipping alignment")
 

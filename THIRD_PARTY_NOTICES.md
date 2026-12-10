@@ -72,8 +72,18 @@ Forced alignment supports user-downloaded SafeTensors bundles (no weights bundle
 
 Speech recognition supports user-downloaded SafeTensors bundles (no weights bundled in this repository, SHA-256 verified on download):
 
-- **Multilingual Base (`whisper-base`):** [`openai/whisper-base`](https://huggingface.co/openai/whisper-base) — MIT / Apache-2.0 (OpenAI).
+- **Multilingual Large v3 Turbo (`whisper-large-v3-turbo`):** [`openai/whisper-large-v3-turbo`](https://huggingface.co/openai/whisper-large-v3-turbo) — MIT (OpenAI).
 - **Multilingual Small (`whisper-small`):** [`openai/whisper-small`](https://huggingface.co/openai/whisper-small) — MIT / Apache-2.0 (OpenAI).
+- **Multilingual Base (`whisper-base`):** [`openai/whisper-base`](https://huggingface.co/openai/whisper-base) — MIT / Apache-2.0 (OpenAI).
+
+---
+
+## Silero VAD (`silero-vad`)
+
+Voice activity detection for phrase-aware ASR chunking supports user-downloaded ONNX weights (not bundled in this repository, SHA-256 verified on download):
+
+- **Repository:** https://github.com/snakers4/silero-vad (`v6.3`, commit `63d4a2a7bfce8cd9bb39ed8fa0afcb5236d73e01`)
+- **License:** MIT License (`Copyright (c) 2020-present Silero Team`)
 
 ---
 

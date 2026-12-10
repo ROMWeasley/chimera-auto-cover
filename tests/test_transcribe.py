@@ -10,16 +10,30 @@ import numpy as np
 import pytest
 import soundfile as sf
 
+from collections import Counter
+
 from chimera_cover.cli import main as cli_main
-from chimera_cover.models import MODEL_REGISTRY, ModelFile, ModelSpec, WhisperAsrParams
+from chimera_cover.models import (
+    MODEL_REGISTRY,
+    CtcAlignParams,
+    ModelFile,
+    ModelSpec,
+    VadParams,
+    WhisperAsrParams,
+)
 from chimera_cover.transcribe import (
     TRANSCRIPT_SCHEMA_VERSION,
     TranscribeError,
     Transcript,
     TranscriptSegment,
+    _extract_whisper_segments,
     clean_transcript_text,
+    detect_speech_probs_silero,
     load_transcript,
+    normalize_asr_audio,
+    plan_vad_chunks,
     plan_vocal_chunks,
+    resolve_vad_model,
     save_transcript,
     transcribe_vocals,
 )
@@ -239,7 +253,7 @@ def test_transcribe_vocals_and_cli_end_to_end_offline(
     )
     assert res.transcript_path is not None and res.transcript_path.is_file()
     assert res.lyrics_path is not None and res.lyrics_path.is_file()
-    assert stages == ["load", "transcribe", "write"]
+    assert stages == ["load", "load_model", "transcribe", "write"]
     assert progress[0] == ("transcribe", 0, 1)
     assert progress[-1] == ("transcribe", 1, 1)
     assert res.transcript.duration_sec == pytest.approx(dur)
@@ -324,3 +338,230 @@ def test_transcribe_rejects_bad_inputs_and_security_violations(tmp_path: Path) -
 
     with pytest.raises(ValueError, match="unsupported language"):
         transcribe_vocals(wav, language="fr", models_dir=cache_dir)
+
+
+def test_normalize_asr_audio_boosts_quiet_vocals_and_preserves_silence() -> None:
+    quiet = 0.05 * np.sin(2.0 * np.pi * 220.0 * np.arange(1600, dtype=np.float32) / 16_000.0)
+    boosted = normalize_asr_audio(quiet)
+    assert float(np.max(np.abs(boosted))) == pytest.approx(10.0 ** (-1.0 / 20.0), rel=1e-3)
+
+    ultra_quiet = 0.001 * np.sin(2.0 * np.pi * 220.0 * np.arange(1600, dtype=np.float32) / 16_000.0)
+    capped = normalize_asr_audio(ultra_quiet, max_gain_db=20.0)
+    assert float(np.max(np.abs(capped))) == pytest.approx(0.01, rel=1e-3)
+
+    near_silence = np.full(1600, 1e-6, dtype=np.float32)
+    untouched = normalize_asr_audio(near_silence)
+    assert np.allclose(untouched, near_silence)
+
+
+def test_plan_vad_chunks_hysteresis_bounded_merge_and_split() -> None:
+    sr = 16_000
+    win = 512
+    # 10 s total = 313 frames: two separated phrases, plus a sub-min-speech blip.
+    probs = np.zeros(313, dtype=np.float32)
+    probs[10:12] = 0.80  # ~64 ms blip (< min_speech_sec=0.15) -> dropped
+    probs[30:90] = 0.70  # speech 1 (0.96..2.88 s)
+    probs[160:220] = 0.65  # speech 2 (5.12..7.04 s, gap > 0.6 s)
+    chunks = plan_vad_chunks(probs, 313 * win, sample_rate=sr, window_samples=win)
+    assert len(chunks) == 2
+    assert chunks[0][1] < chunks[1][0]
+
+    # Long continuous speech > max_chunk_sec splits at lowest-prob dip.
+    long_probs = np.full(400, 0.85, dtype=np.float32)  # ~12.8 s
+    long_probs[250:255] = 0.25  # dip inside [0.55*8, 8] s
+    split_chunks = plan_vad_chunks(
+        long_probs,
+        400 * win,
+        sample_rate=sr,
+        window_samples=win,
+        max_chunk_sec=8.0,
+    )
+    assert len(split_chunks) == 2
+    assert split_chunks[0][1] == split_chunks[1][0]
+    assert 248 * win <= split_chunks[0][1] <= 258 * win
+
+
+def test_detect_speech_probs_silero_mock_contract(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    import onnxruntime as ort
+
+    calls: list[dict[str, object]] = []
+
+    class _FakeSession:
+        def __init__(self, path: str, providers: list[str], sess_options: object) -> None:
+            assert providers == ["CPUExecutionProvider"]
+
+        def run(self, _outputs: object, inputs: dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+            inp = inputs["input"]
+            state = inputs["state"]
+            sr_arr = inputs["sr"]
+            assert inp.shape == (1, 576) and inp.dtype == np.float32
+            assert state.shape == (2, 1, 128) and state.dtype == np.float32
+            assert sr_arr.shape == () and sr_arr.dtype == np.int64 and int(sr_arr) == 16_000
+            calls.append({"tail": inp[0, :64].copy()})
+            next_state = state + 0.1
+            return np.array([[0.75]], dtype=np.float32), next_state
+
+    monkeypatch.setattr(ort, "InferenceSession", _FakeSession)
+    vad_file = tmp_path / "silero_vad.onnx"
+    vad_file.write_bytes(b"fake-onnx")
+    audio = np.arange(1000, dtype=np.float32) / 1000.0
+    probs = detect_speech_probs_silero(audio, vad_file, num_threads=1)
+    assert probs.shape == (2,)
+    assert np.allclose(probs, [0.75, 0.75])
+    # Second frame must receive the last 64 samples of frame 0 as context.
+    assert np.allclose(calls[0]["tail"], np.zeros(64, dtype=np.float32))
+    assert np.allclose(calls[1]["tail"], audio[512 - 64 : 512])
+
+
+def test_extract_whisper_segments_offsets_and_clamping() -> None:
+    class _FakeTok:
+        def convert_ids_to_tokens(self, tid: int) -> str:
+            return "<|en|>" if tid == 50259 else "tok"
+
+        def decode(self, seq: list[int], skip_special_tokens: bool = True) -> str:
+            return "first line" if 10 in seq else "second line"
+
+    votes: Counter[str] = Counter()
+    out = {
+        "sequences": [np.array([50258, 50259, 10, 20])],
+        "segments": [
+            [
+                {"start": 0.2, "end": 1.4, "tokens": np.array([10])},
+                {"start": 1.2, "end": 3.5, "tokens": np.array([20])},
+            ]
+        ],
+    }
+    segs = _extract_whisper_segments(
+        out,
+        _FakeTok(),
+        chunk_start_sec=5.0,
+        chunk_end_sec=7.5,
+        duration_sec=10.0,
+        prev_end_sec=4.8,
+        detect_lang=True,
+        detected_votes=votes,
+    )
+    assert votes["en"] == 1
+    assert [(s.text, s.start_sec, s.end_sec) for s in segs] == [
+        ("first line", 5.2, 6.4),
+        ("second line", 6.4, 7.5),
+    ]
+
+
+def test_transcribe_with_vad_and_anchored_align_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from transformers import Wav2Vec2Config, Wav2Vec2ForCTC
+
+    import chimera_cover.transcribe as tr_mod
+
+    cache_dir = tmp_path / "models"
+    _create_synthetic_whisper_bundle(cache_dir, monkeypatch)
+
+    # Local minimal Wav2Vec2 bundle so this test stays self-contained.
+    w2v_dir = cache_dir / "wav2vec2-en"
+    w2v_dir.mkdir(parents=True, exist_ok=True)
+    vocab = {"<pad>": 0, "|": 1, "A": 2, "B": 3, "H": 4, "E": 5, "L": 6, "O": 7}
+    (w2v_dir / "vocab.json").write_text(json.dumps(vocab), encoding="utf-8")
+    (w2v_dir / "preprocessor_config.json").write_text(
+        json.dumps({"sampling_rate": 16_000, "do_normalize": True}), encoding="utf-8"
+    )
+    Wav2Vec2ForCTC(
+        Wav2Vec2Config(
+            vocab_size=len(vocab),
+            hidden_size=16,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            intermediate_size=32,
+            conv_dim=(16, 16, 16, 16, 16, 16, 16),
+            conv_stride=(5, 2, 2, 2, 2, 2, 2),
+            conv_kernel=(10, 3, 3, 3, 3, 2, 2),
+            pad_token_id=0,
+        )
+    ).save_pretrained(w2v_dir, safe_serialization=True)
+    w2v_files = tuple(
+        ModelFile(
+            filename=p.name,
+            url=f"https://huggingface.co/test/w2v/resolve/rev1/{p.name}",
+            sha256=hashlib.sha256(p.read_bytes()).hexdigest(),
+            size_bytes=p.stat().st_size,
+        )
+        for p in sorted(w2v_dir.iterdir())
+        if p.is_file()
+    )
+    monkeypatch.setitem(
+        MODEL_REGISTRY,
+        "wav2vec2-en",
+        ModelSpec(
+            model_id="wav2vec2-en",
+            filename="wav2vec2-en",
+            stage="align",
+            size_bytes=sum(f.size_bytes for f in w2v_files),
+            attribution="Synthetic Test",
+            license_note="Apache-2.0",
+            usage_caveat="Test fixture",
+            ctc=CtcAlignParams(language="en", sample_rate=16_000, repo_id="test/w2v", revision="rev1"),
+            files=w2v_files,
+        ),
+    )
+
+    vad_bytes = b"synthetic-vad-onnx"
+    vad_path = cache_dir / "silero_vad.onnx"
+    vad_path.write_bytes(vad_bytes)
+    monkeypatch.setitem(
+        MODEL_REGISTRY,
+        "synth-vad",
+        ModelSpec(
+            model_id="synth-vad",
+            filename="silero_vad.onnx",
+            stage="vad",
+            url="https://raw.githubusercontent.com/snakers4/silero-vad/rev1/silero_vad.onnx",
+            sha256=hashlib.sha256(vad_bytes).hexdigest(),
+            size_bytes=len(vad_bytes),
+            attribution="Synthetic VAD",
+            license_note="MIT",
+            usage_caveat="Test fixture",
+            vad=VadParams(sample_rate=16_000, window_samples=512, context_samples=64),
+        ),
+    )
+
+    def _fake_silero(mono_16k: np.ndarray, *_args: object, **_kwargs: object) -> np.ndarray:
+        n_frames = (mono_16k.size + 511) // 512
+        probs = np.zeros(n_frames, dtype=np.float32)
+        probs[5 : min(n_frames, 80)] = 0.85
+        return probs
+
+    monkeypatch.setattr(tr_mod, "detect_speech_probs_silero", _fake_silero)
+
+    sr = 48_000
+    dur = 4.0
+    t = np.arange(round(sr * dur), dtype=np.float32) / sr
+    wav_path = tmp_path / "vocals.wav"
+    sf.write(wav_path, (0.2 * np.sin(2.0 * np.pi * 220.0 * t)).reshape(-1, 1), sr, subtype="FLOAT")
+
+    work_dir = tmp_path / "work"
+    rc = cli_main(
+        [
+            "transcribe",
+            str(wav_path),
+            str(work_dir),
+            "--lang",
+            "en",
+            "--model",
+            "synth-whisper",
+            "--vad-model",
+            "synth-vad",
+            "--models-dir",
+            str(cache_dir),
+            "--threads",
+            "1",
+            "--align",
+            "-q",
+        ]
+    )
+    assert rc == 0
+    al_data = json.loads((work_dir / "alignment.json").read_text(encoding="utf-8"))
+    assert al_data["diagnostics"]["windowed"] is True
+    assert len(al_data["words"]) >= 1
+    assert resolve_vad_model(None, models_dir=cache_dir) is None

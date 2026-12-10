@@ -58,11 +58,17 @@ class _FakeOpener:
 
 
 def test_manifest_specs_are_valid() -> None:
+    import chimera_cover.models as models_mod
+    import chimera_cover.models_catalog as catalog_mod
+
+    assert models_mod.MODEL_REGISTRY is catalog_mod.MODEL_REGISTRY
     specs = list_models()
-    assert len(specs) >= 9
+    assert len(specs) >= 11
     for spec in specs:
-        assert spec.stage in ("separate", "lead", "dereverb", "align", "transcribe", "g2p")
+        assert spec.stage in ("separate", "lead", "dereverb", "align", "transcribe", "vad", "g2p")
         assert spec.total_size_bytes > 0
+        if spec.is_bundle:
+            assert spec.total_size_bytes == spec.size_bytes
         assert len(spec.manifest_sha256) == 64
         int(spec.manifest_sha256, 16)
         assert spec.manifest_sha256 == spec.manifest_sha256.lower()
@@ -101,6 +107,12 @@ def test_manifest_specs_are_valid() -> None:
             assert spec.lexicon.language == "en"
             assert spec.lexicon.format == "cmudict"
             assert spec.filename.endswith(".dict")
+        if spec.vad is not None:
+            assert not spec.is_bundle
+            assert spec.vad.sample_rate == 16_000
+            assert spec.vad.window_samples == 512
+            assert spec.vad.context_samples == 64
+            assert spec.filename.endswith(".onnx")
 
 
 @pytest.mark.parametrize(
@@ -389,8 +401,10 @@ def test_cli_models_list_and_verify(tmp_path: Path, capsys: pytest.CaptureFixtur
     assert "foxjoy-reverb-hq" in out
     assert "wav2vec2-en" in out
     assert "wav2vec2-de" in out
+    assert "whisper-large-v3-turbo" in out
     assert "whisper-base" in out
     assert "whisper-small" in out
+    assert "silero-vad" in out
     assert "cmudict-en" in out
 
     assert cli_main(["models", "verify", "--models-dir", str(cache_dir)]) == 0

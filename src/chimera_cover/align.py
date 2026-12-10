@@ -6,10 +6,8 @@ import gc
 import json
 import math
 import os
-import re
 import time
-import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -17,6 +15,24 @@ from typing import Any
 import numpy as np
 import soundfile as sf
 
+from chimera_cover.align_text import (
+    ACTIVE_FRAME_MIN_DBFS,
+    ACTIVE_FRAME_REL_DB,
+    LOW_CONFIDENCE_WARN_THRESHOLD,
+    LOW_COVERAGE_WARN_THRESHOLD,
+    SHORT_WORD_SEC,
+    WORD_LOW_CONFIDENCE_THRESHOLD,
+    AlignmentDiagnostics,
+    AlignmentError,
+    TargetWord,
+    _expand_integer_words,
+    _normalize_word_chars,
+    _strip_outer_punct,
+    _tokenize_lyrics_lines,
+    compute_active_frame_mask,
+    diagnose_alignment,
+    prepare_lyric_targets,
+)
 from chimera_cover.analyze import resample_mono
 from chimera_cover.ingest import IngestError, _validate_input_file
 from chimera_cover.ir import (
@@ -34,26 +50,28 @@ ALIGNMENT_SCHEMA_VERSION = 1
 ALIGN_SAMPLE_RATE = 16_000
 DEFAULT_CHUNK_SEC = 20.0
 DEFAULT_OVERLAP_SEC = 2.0
+DEFAULT_WINDOW_PAD_SEC = 0.75
 MAX_LYRICS_BYTES = 256 * 1024
 
-_SECTION_HEADER_RE = re.compile(r"^\s*\[[^\]]+\]\s*$")
-_TOKEN_SPLIT_RE = re.compile(r"[\s\u2010-\u2015-]+")
-_OUTER_PUNCT = ",.!?;:\"()[]{}«»„“”‚…—–~*_/\\|'"
-_APOSTROPHE_TRANS = str.maketrans({"\u2019": "'", "\u2018": "'", "`": "'"})
-
-
-class AlignmentError(RuntimeError):
-    """Raised when lyrics loading, CTC scoring, or forced alignment fails."""
+MIN_NORM_STD = 1e-4
+QUIET_CHUNK_STD_FLOOR_RATIO = 0.10
 
 
 @dataclass(frozen=True, slots=True)
-class TargetWord:
-    """Normalized lyric word and its CTC vocabulary token sequence."""
+class AlignmentWindow:
+    """Time-bounded transcript segment used to anchor forced alignment."""
 
     text: str
-    normalized: str
-    token_ids: tuple[int, ...]
-    line_index: int = 0
+    start_sec: float
+    end_sec: float
+
+    def validate(self, prefix: str = "windows") -> None:
+        if not isinstance(self.text, str):
+            raise ValueError(f"{prefix}.text must be a string")
+        start = _require_nonneg(self.start_sec, f"{prefix}.start_sec")
+        end = _require_nonneg(self.end_sec, f"{prefix}.end_sec")
+        if end < start:
+            raise ValueError(f"{prefix} must satisfy end_sec >= start_sec, got {start}..{end}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,6 +142,7 @@ class LyricsAlignment:
     schema_version: int = ALIGNMENT_SCHEMA_VERSION
     words: list[AlignedWord] = field(default_factory=list)
     mean_confidence: float = 0.0
+    diagnostics: AlignmentDiagnostics | None = None
     elapsed_sec: float | None = None
 
     def validate(self) -> None:
@@ -164,7 +183,7 @@ class LyricsAlignment:
 
     def to_dict(self) -> dict[str, Any]:
         self.validate()
-        return {
+        out: dict[str, Any] = {
             "schema_version": self.schema_version,
             "source_path": self.source_path,
             "language": self.language,
@@ -175,12 +194,16 @@ class LyricsAlignment:
             "mean_confidence": round(float(self.mean_confidence), 4),
             "words": [w.to_dict() for w in self.words],
         }
+        if self.diagnostics is not None:
+            out["diagnostics"] = self.diagnostics.to_dict()
+        return out
 
     def to_word_spans(self) -> list[WordSpan]:
         return [w.to_word_span() for w in self.words]
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> LyricsAlignment:
+        diag_raw = data.get("diagnostics")
         return cls(
             schema_version=int(data.get("schema_version", ALIGNMENT_SCHEMA_VERSION)),
             source_path=str(data["source_path"]),
@@ -191,6 +214,7 @@ class LyricsAlignment:
             frame_duration_sec=float(data.get("frame_duration_sec", 0.02)),
             mean_confidence=float(data.get("mean_confidence", 0.0)),
             words=[AlignedWord.from_dict(w) for w in data.get("words", [])],
+            diagnostics=AlignmentDiagnostics.from_dict(diag_raw) if isinstance(diag_raw, dict) else None,
         )
 
 
@@ -233,75 +257,35 @@ def load_lyrics_file(path: str | Path, *, max_bytes: int = MAX_LYRICS_BYTES) -> 
         raise AlignmentError(f"lyrics file {resolved} is not valid UTF-8: {exc}") from exc
 
 
-def _normalize_word_chars(
-    text: str,
-    vocab: dict[str, int],
-    *,
-    is_upper: bool,
-) -> tuple[str, tuple[int, ...]]:
-    # Preserve German 'ß' by using .lower() instead of .casefold() for lowercase vocabs.
-    folded = text.translate(_APOSTROPHE_TRANS)
-    cased = folded.upper() if is_upper else folded.lower()
-
-    norm_chars: list[str] = []
-    token_ids: list[int] = []
-    for ch in cased:
-        if ch in vocab:
-            norm_chars.append(ch)
-            token_ids.append(vocab[ch])
-            continue
-
-        decomposed = unicodedata.normalize("NFKD", ch)
-        for base in decomposed:
-            if unicodedata.combining(base):
-                continue
-            base_cased = base.upper() if is_upper else base.lower()
-            if base_cased in vocab:
-                norm_chars.append(base_cased)
-                token_ids.append(vocab[base_cased])
-    return "".join(norm_chars), tuple(token_ids)
+def load_alignment_windows(transcript_path: str | Path) -> list[AlignmentWindow]:
+    """Load validated AlignmentWindow anchors from a Transcript JSON artifact."""
+    try:
+        resolved = _validate_input_file(transcript_path)
+    except IngestError as exc:
+        raise AlignmentError(str(exc)) from exc
+    try:
+        data = json.loads(resolved.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise AlignmentError(f"failed to read transcript JSON {resolved}: {exc}") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("segments"), list):
+        raise AlignmentError(f"transcript JSON {resolved} missing 'segments' list")
+    windows: list[AlignmentWindow] = []
+    for idx, item in enumerate(data["segments"]):
+        if not isinstance(item, dict):
+            raise AlignmentError(f"transcript segment {idx} must be an object")
+        win = AlignmentWindow(
+            text=str(item.get("text", "")),
+            start_sec=float(item["start_sec"]),
+            end_sec=float(item["end_sec"]),
+        )
+        win.validate(f"windows[{idx}]")
+        windows.append(win)
+    return windows
 
 
-def prepare_lyric_targets(lyrics_text: str, vocab: dict[str, int]) -> list[TargetWord]:
-    """Normalize lyrics into CTC target words mapped onto vocab token IDs."""
-    if not isinstance(lyrics_text, str):
-        raise AlignmentError("lyrics_text must be a string")
-    if not isinstance(vocab, dict) or not vocab:
-        raise AlignmentError("CTC vocabulary must be a non-empty mapping")
-
-    is_upper = ("A" in vocab) and ("a" not in vocab)
-    targets: list[TargetWord] = []
-    line_idx = 0
-
-    for raw_line in lyrics_text.splitlines():
-        stripped = raw_line.strip()
-        if not stripped or _SECTION_HEADER_RE.match(stripped):
-            continue
-
-        line_had_word = False
-        for piece in _TOKEN_SPLIT_RE.split(stripped):
-            clean = piece.strip(_OUTER_PUNCT)
-            if not clean:
-                continue
-            normalized, token_ids = _normalize_word_chars(clean, vocab, is_upper=is_upper)
-            if not token_ids:
-                continue
-            targets.append(
-                TargetWord(
-                    text=clean,
-                    normalized=normalized,
-                    token_ids=token_ids,
-                    line_index=line_idx,
-                )
-            )
-            line_had_word = True
-
-        if line_had_word:
-            line_idx += 1
-
-    if not targets:
-        raise AlignmentError("no alignable lyric tokens remained after normalization")
-    return targets
+def _min_ctc_frames(targets: Sequence[TargetWord]) -> int:
+    flat = [tid for t in targets for tid in t.token_ids]
+    return len(flat) + sum(1 for a, b in zip(flat, flat[1:]) if a == b)
 
 
 def ctc_forced_align(
@@ -458,6 +442,116 @@ def ctc_forced_align(
     return aligned
 
 
+def ctc_forced_align_windowed(
+    log_probs: np.ndarray,
+    window_targets: Sequence[tuple[AlignmentWindow, list[TargetWord]]],
+    *,
+    blank_id: int,
+    frame_duration_sec: float,
+    duration_sec: float,
+    word_delim_id: int | None = None,
+    window_pad_sec: float = DEFAULT_WINDOW_PAD_SEC,
+) -> list[AlignedWord]:
+    """Run CTC Viterbi alignment per anchored time window to prevent global drift."""
+    if log_probs.ndim != 2 or log_probs.shape[0] == 0 or log_probs.shape[1] == 0:
+        raise AlignmentError(f"expected non-empty 2D log_probs (T, V), got shape {log_probs.shape}")
+    _require_pos(frame_duration_sec, "frame_duration_sec")
+    _require_pos(duration_sec, "duration_sec")
+    if isinstance(window_pad_sec, bool) or not math.isfinite(window_pad_sec) or window_pad_sec < 0.0:
+        raise ValueError(f"window_pad_sec must be finite and >= 0, got {window_pad_sec!r}")
+
+    non_empty = [(win, targets) for win, targets in window_targets if targets]
+    if not non_empty:
+        raise AlignmentError("no alignable lyric tokens remained in alignment windows")
+
+    n_frames = log_probs.shape[0]
+    min_frames_list = [_min_ctc_frames(targets) for _, targets in non_empty]
+    total_min = sum(min_frames_list)
+    if n_frames < total_min:
+        raise AlignmentError(
+            f"audio too short ({n_frames} frames) for {total_min} minimum windowed frames"
+        )
+
+    aligned_all: list[AlignedWord] = []
+    prev_end_frame = 0
+    prev_end_sec = 0.0
+
+    for idx, (win, targets) in enumerate(non_empty):
+        win.validate(f"windows[{idx}]")
+        min_f = min_frames_list[idx]
+        rem_min = sum(min_frames_list[idx + 1 :])
+        max_allowed_end = n_frames - rem_min
+
+        f_start = max(
+            prev_end_frame,
+            int(math.floor(max(0.0, win.start_sec - window_pad_sec) / frame_duration_sec)),
+        )
+        f_end = min(
+            max_allowed_end,
+            int(math.ceil(min(duration_sec, win.end_sec + window_pad_sec) / frame_duration_sec)),
+        )
+        if idx + 1 < len(non_empty):
+            next_win = non_empty[idx + 1][0]
+            next_cap = int(math.ceil(min(duration_sec, next_win.start_sec + window_pad_sec) / frame_duration_sec))
+            f_end = min(f_end, max(f_start + min_f, min(max_allowed_end, next_cap)))
+
+        if f_end - f_start < min_f:
+            f_end = min(max_allowed_end, f_start + min_f)
+        if f_end - f_start < min_f:
+            f_start = max(prev_end_frame, f_end - min_f)
+        if f_end - f_start < min_f:
+            raise AlignmentError(
+                f"window {idx} ({win.start_sec:.2f}..{win.end_sec:.2f}s) cannot fit {min_f} CTC frames"
+            )
+
+        offset_sec = f_start * frame_duration_sec
+        sub_dur = max(1e-4, min(duration_sec - offset_sec, (f_end - f_start) * frame_duration_sec))
+        sub_words = ctc_forced_align(
+            log_probs[f_start:f_end],
+            targets,
+            blank_id=blank_id,
+            frame_duration_sec=frame_duration_sec,
+            duration_sec=sub_dur,
+            word_delim_id=word_delim_id,
+        )
+
+        for word in sub_words:
+            abs_start = min(duration_sec, max(prev_end_sec, offset_sec + word.start_sec))
+            abs_end = min(duration_sec, max(abs_start + 1e-4, offset_sec + word.end_sec))
+            aligned_all.append(
+                AlignedWord(
+                    text=word.text,
+                    normalized=word.normalized,
+                    start_sec=abs_start,
+                    end_sec=abs_end,
+                    confidence=word.confidence,
+                    line_index=word.line_index,
+                )
+            )
+            prev_end_sec = abs_end
+        prev_end_frame = max(
+            prev_end_frame + min_f,
+            min(max_allowed_end, int(math.ceil(prev_end_sec / frame_duration_sec))),
+        )
+
+    return aligned_all
+
+
+def _conv_receptive_field(kernels: Sequence[int], strides: Sequence[int]) -> tuple[int, int]:
+    """Compute exact 1-D CNN receptive field and total stride across stacked conv layers."""
+    if not kernels or not strides or len(kernels) != len(strides):
+        raise AlignmentError(f"invalid CNN kernel/stride configuration: {kernels!r} / {strides!r}")
+    rf = 1
+    stride = 1
+    for k, s in zip(kernels, strides, strict=True):
+        k_i, s_i = int(k), int(s)
+        if k_i <= 0 or s_i <= 0:
+            raise AlignmentError(f"CNN kernel and stride must be positive, got k={k_i}, s={s_i}")
+        rf += (k_i - 1) * stride
+        stride *= s_i
+    return rf, stride
+
+
 def _load_bundle_metadata(model_dir: Path) -> tuple[dict[str, int], int, int | None, int, bool]:
     cfg_path = model_dir / "config.json"
     vocab_path = model_dir / "vocab.json"
@@ -533,44 +627,57 @@ def score_ctc_emissions(
     model.eval()
 
     try:
+        conv_kernel = getattr(model.config, "conv_kernel", None) or [10, 3, 3, 3, 3, 2, 2]
         conv_stride = getattr(model.config, "conv_stride", None) or [5, 2, 2, 2, 2, 2, 2]
-        stride = max(1, int(math.prod(int(s) for s in conv_stride)))
-        chunk_samples = max(stride, (int(round(chunk_sec * ALIGN_SAMPLE_RATE)) // stride) * stride)
-        overlap_samples = max(0, (int(round(overlap_sec * ALIGN_SAMPLE_RATE)) // stride) * stride)
+        rf, stride = _conv_receptive_field(conv_kernel, conv_stride)
+        extra_rf = max(0, rf - stride)
 
         n_samples = mono_audio.size
-        total_chunks = max(1, (n_samples + chunk_samples - 1) // chunk_samples)
+        total_frames = max(1, (n_samples + stride - 1) // stride)
+        chunk_frames = max(1, int(round(chunk_sec * ALIGN_SAMPLE_RATE)) // stride)
+        overlap_frames = max(0, int(round(overlap_sec * ALIGN_SAMPLE_RATE)) // stride)
+        total_chunks = max(1, (total_frames + chunk_frames - 1) // chunk_frames)
+        global_std = float(np.std(mono_audio)) if do_normalize else 0.0
+
         if on_progress is not None:
             on_progress(0, total_chunks)
 
         chunks_lp: list[np.ndarray] = []
         with torch.inference_mode():
             for idx in range(total_chunks):
-                start = idx * chunk_samples
-                end = min(n_samples, start + chunk_samples)
-                ctx_start = max(0, start - overlap_samples)
-                ctx_end = min(n_samples, end + overlap_samples)
-                left_pad = start - ctx_start
-                right_pad = ctx_end - end
+                start_f = idx * chunk_frames
+                end_f = min(total_frames, start_f + chunk_frames)
+                ctx_start_f = max(0, start_f - overlap_frames)
+                ctx_end_f = min(total_frames, end_f + overlap_frames)
 
-                seg = np.ascontiguousarray(mono_audio[ctx_start:ctx_end], dtype=np.float32)
+                req_start = ctx_start_f * stride
+                # Add rf - stride extra tail samples so valid CNN convolutions emit exact ctx_end_f - ctx_start_f frames.
+                req_end = ctx_end_f * stride + extra_rf
+                slice_end = min(n_samples, req_end)
+                seg = np.ascontiguousarray(mono_audio[req_start:slice_end], dtype=np.float32)
+                if req_end > slice_end:
+                    seg = np.pad(seg, (0, req_end - slice_end))
+
                 if do_normalize:
                     mean = float(np.mean(seg))
                     std = float(np.std(seg))
-                    if std >= 1e-6:
-                        seg = (seg - mean) / std
-                    else:
+                    if std < 1e-6:
                         seg = np.zeros_like(seg, dtype=np.float32)
+                    else:
+                        # Prevent near-silent bleed chunks from amplifying background hiss to unit variance.
+                        denom = max(std, global_std * QUIET_CHUNK_STD_FLOOR_RATIO, MIN_NORM_STD)
+                        seg = (seg - mean) / denom
 
                 tensor = torch.from_numpy(seg).unsqueeze(0)
                 logits = model(tensor).logits[0]
                 lp = torch.log_softmax(logits, dim=-1).cpu().numpy().astype(np.float32, copy=False)
 
-                n_frames = lp.shape[0]
-                if n_frames > 0 and (left_pad > 0 or right_pad > 0):
-                    trim_l = min(left_pad // stride, max(0, n_frames - 1))
-                    trim_r = min(right_pad // stride, max(0, n_frames - trim_l - 1))
-                    lp = lp[trim_l : n_frames - trim_r]
+                trim_l = start_f - ctx_start_f
+                keep = end_f - start_f
+                if lp.shape[0] >= trim_l + keep:
+                    lp = lp[trim_l : trim_l + keep]
+                elif lp.shape[0] > 0:
+                    lp = lp[min(trim_l, lp.shape[0] - 1) :]
 
                 if lp.shape[0] > 0:
                     chunks_lp.append(lp)
@@ -596,6 +703,8 @@ def align_lyrics(
     language: str = "en",
     model_id: str | None = None,
     models_dir: str | Path | None = None,
+    windows: Sequence[AlignmentWindow] | None = None,
+    window_pad_sec: float = DEFAULT_WINDOW_PAD_SEC,
     num_threads: int = 2,
     max_duration_sec: float = MAX_DURATION_SEC,
     on_stage: Callable[[str, str], None] | None = None,
@@ -655,7 +764,26 @@ def align_lyrics(
         raise AlignmentError(str(exc)) from exc
 
     vocab, blank_id, word_delim_id, model_sr, do_normalize = _load_bundle_metadata(model_dir)
-    targets = prepare_lyric_targets(lyrics_text, vocab)
+    window_targets: list[tuple[AlignmentWindow, list[TargetWord]]] = []
+    if windows is not None:
+        line_idx = 0
+        for idx, win in enumerate(windows):
+            win.validate(f"windows[{idx}]")
+            if win.end_sec > duration_sec + 1e-4:
+                raise AlignmentError(
+                    f"windows[{idx}].end_sec ({win.end_sec}) exceeds duration_sec ({duration_sec})"
+                )
+            w_targets, line_idx = _tokenize_lyrics_lines(
+                win.text, vocab, language=lang, start_line_index=line_idx
+            )
+            if w_targets:
+                window_targets.append((win, w_targets))
+        if not window_targets:
+            raise AlignmentError("no alignable lyric tokens remained in alignment windows")
+        total_words = sum(len(t) for _, t in window_targets)
+    else:
+        targets = prepare_lyric_targets(lyrics_text, vocab, language=lang)
+        total_words = len(targets)
 
     raw, orig_sr = sf.read(str(resolved), dtype="float32", always_2d=True)
     if raw.ndim != 2 or raw.shape[0] == 0 or raw.shape[1] not in (1, 2):
@@ -676,19 +804,47 @@ def align_lyrics(
         num_threads=num_threads,
         on_progress=(lambda d, t: on_progress("score", d, t)) if on_progress is not None else None,
     )
+
+    frame_duration_sec = duration_sec / log_probs.shape[0]
+    active_mask = compute_active_frame_mask(
+        mono_model,
+        sample_rate=model_sr,
+        n_frames=log_probs.shape[0],
+        frame_duration_sec=frame_duration_sec,
+    )
     del mono_model
 
-    _emit_stage("align", f"Decoding CTC Viterbi alignment ({len(targets)} words)")
-    frame_duration_sec = duration_sec / log_probs.shape[0]
-    aligned_words = ctc_forced_align(
-        log_probs,
-        targets,
-        blank_id=blank_id,
-        frame_duration_sec=frame_duration_sec,
-        duration_sec=duration_sec,
-        word_delim_id=word_delim_id,
+    use_windows = windows is not None
+    _emit_stage(
+        "align",
+        f"Decoding {'anchored ' if use_windows else ''}CTC Viterbi alignment ({total_words} words)",
     )
-    mean_conf = float(np.mean([w.confidence for w in aligned_words])) if aligned_words else 0.0
+    if use_windows:
+        aligned_words = ctc_forced_align_windowed(
+            log_probs,
+            window_targets,
+            blank_id=blank_id,
+            frame_duration_sec=frame_duration_sec,
+            duration_sec=duration_sec,
+            word_delim_id=word_delim_id,
+            window_pad_sec=window_pad_sec,
+        )
+    else:
+        aligned_words = ctc_forced_align(
+            log_probs,
+            targets,
+            blank_id=blank_id,
+            frame_duration_sec=frame_duration_sec,
+            duration_sec=duration_sec,
+            word_delim_id=word_delim_id,
+        )
+
+    diagnostics = diagnose_alignment(
+        aligned_words,
+        active_mask=active_mask,
+        frame_duration_sec=frame_duration_sec,
+        windowed=use_windows,
+    )
 
     alignment = LyricsAlignment(
         source_path=str(resolved),
@@ -698,7 +854,8 @@ def align_lyrics(
         sample_rate=model_sr,
         frame_duration_sec=frame_duration_sec,
         words=aligned_words,
-        mean_confidence=mean_conf,
+        mean_confidence=diagnostics.mean_confidence,
+        diagnostics=diagnostics,
         elapsed_sec=time.monotonic() - t0,
     )
     alignment.validate()

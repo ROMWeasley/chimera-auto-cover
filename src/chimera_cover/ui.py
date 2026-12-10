@@ -410,6 +410,14 @@ class TerminalUI:
         self.stderr.write(f"{self._style_err(prefix, '36')} {clean}\n")
         self.stderr.flush()
 
+    def warn(self, message: str) -> None:
+        """Print a sanitized warning line to stderr."""
+        if self.quiet:
+            return
+        clean = sanitize_text(message)
+        self.stderr.write(f"{self._style_err('!', '33')} {clean}\n")
+        self.stderr.flush()
+
     def progress(
         self,
         label: str,

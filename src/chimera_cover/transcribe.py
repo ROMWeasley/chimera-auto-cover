@@ -1,4 +1,4 @@
-"""Offline CPU Whisper speech recognition for English and German vocals."""
+"""Offline CPU Whisper speech recognition and Silero VAD chunking for EN/DE vocals."""
 
 from __future__ import annotations
 
@@ -26,7 +26,14 @@ from chimera_cover.ir import (
     _require_nonneg,
     _require_pos,
 )
-from chimera_cover.models import DEFAULT_ASR_MODEL, ModelError, get_model_spec, verify_model
+from chimera_cover.models import (
+    DEFAULT_ASR_MODEL,
+    DEFAULT_VAD_MODEL,
+    ModelError,
+    get_model_spec,
+    model_local_status,
+    verify_model,
+)
 
 TRANSCRIPT_SCHEMA_VERSION = 1
 WHISPER_SAMPLE_RATE = 16_000
@@ -35,6 +42,22 @@ DEFAULT_ACTIVITY_DBFS = -45.0
 DEFAULT_MIN_SILENCE_SEC = 1.0
 DEFAULT_PAD_SEC = 0.35
 SUPPORTED_ASR_LANGUAGES = frozenset({"en", "de", "auto"})
+
+ASR_TARGET_PEAK_DBFS = -1.0
+ASR_MAX_GAIN_DB = 30.0
+ASR_MIN_SIGNAL_PEAK = 1e-4
+
+DEFAULT_VAD_THRESHOLD = 0.35
+DEFAULT_VAD_NEG_THRESHOLD = 0.20
+DEFAULT_VAD_MIN_SPEECH_SEC = 0.15
+DEFAULT_VAD_MIN_SILENCE_SEC = 0.60
+DEFAULT_VAD_PAD_SEC = 0.25
+
+DEFAULT_NUM_BEAMS = 5
+DEFAULT_TEMPERATURES: tuple[float, ...] = (0.0, 0.2, 0.4, 0.6)
+DEFAULT_COMPRESSION_RATIO_THRESHOLD = 2.0
+DEFAULT_LOGPROB_THRESHOLD = -1.0
+DEFAULT_NO_SPEECH_THRESHOLD = 0.6
 
 _MUSIC_SYMBOLS_RE = re.compile(r"[♪♫🎵🎶]+")
 _NON_SPEECH_TAG_RE = re.compile(
@@ -48,7 +71,7 @@ _LANG_TOKEN_RE = re.compile(r"^<\|([a-z]{2,3})\|>$")
 
 
 class TranscribeError(RuntimeError):
-    """Raised when audio validation, Whisper ASR execution, or transcript I/O fails."""
+    """Raised when audio validation, VAD/Whisper execution, or transcript I/O fails."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,6 +236,187 @@ def clean_transcript_text(raw_text: str) -> str:
     return cleaned
 
 
+def normalize_asr_audio(
+    mono_audio: np.ndarray,
+    *,
+    target_peak_dbfs: float = ASR_TARGET_PEAK_DBFS,
+    max_gain_db: float = ASR_MAX_GAIN_DB,
+    min_signal_peak: float = ASR_MIN_SIGNAL_PEAK,
+) -> np.ndarray:
+    """Peak-normalize quiet separated vocals while leaving near-digital silence untouched."""
+    if mono_audio.ndim != 1 or mono_audio.size == 0:
+        raise TranscribeError(f"expected non-empty 1-D audio array, got shape {mono_audio.shape}")
+    arr = np.ascontiguousarray(mono_audio, dtype=np.float32)
+    peak = float(np.max(np.abs(arr)))
+    if not math.isfinite(peak) or peak < min_signal_peak:
+        return arr.copy()
+    target_amp = 10.0 ** (target_peak_dbfs / 20.0)
+    max_gain = 10.0 ** (max_gain_db / 20.0)
+    gain = min(target_amp / peak, max_gain)
+    return np.ascontiguousarray(arr * np.float32(gain), dtype=np.float32)
+
+
+def resolve_vad_model(
+    vad_model: str | None,
+    *,
+    models_dir: str | Path | None = None,
+) -> str | None:
+    """Resolve optional VAD model ID ('auto' selects installed default or None)."""
+    if vad_model is None or not str(vad_model).strip():
+        return None
+    req = str(vad_model).strip()
+    if req == "auto":
+        try:
+            status, _ = model_local_status(DEFAULT_VAD_MODEL, models_dir=models_dir)
+        except ModelError:
+            return None
+        return DEFAULT_VAD_MODEL if status == "installed" else None
+
+    try:
+        spec = get_model_spec(req)
+    except ModelError as exc:
+        raise TranscribeError(str(exc)) from exc
+    if spec.stage != "vad" or spec.vad is None:
+        raise TranscribeError(f"model {req!r} has stage {spec.stage!r}, expected 'vad'")
+    return req
+
+
+def detect_speech_probs_silero(
+    mono_16k: np.ndarray,
+    model_path: str | Path,
+    *,
+    sample_rate: int = WHISPER_SAMPLE_RATE,
+    window_samples: int = 512,
+    context_samples: int = 64,
+    num_threads: int = 1,
+) -> np.ndarray:
+    """Run Silero VAD v6.3 ONNX frame-by-frame and return speech probabilities."""
+    if mono_16k.ndim != 1 or mono_16k.size == 0:
+        raise TranscribeError(f"expected non-empty 1-D audio array, got shape {mono_16k.shape}")
+    if sample_rate != WHISPER_SAMPLE_RATE:
+        raise ValueError(f"Silero VAD expects {WHISPER_SAMPLE_RATE} Hz audio, got {sample_rate}")
+    if window_samples <= 0 or context_samples < 0:
+        raise ValueError("window_samples must be positive and context_samples >= 0")
+
+    import onnxruntime as ort
+
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = max(1, min(4, int(num_threads)))
+    opts.inter_op_num_threads = 1
+
+    session = ort.InferenceSession(
+        str(model_path),
+        providers=["CPUExecutionProvider"],
+        sess_options=opts,
+    )
+    try:
+        arr = np.ascontiguousarray(mono_16k, dtype=np.float32)
+        rem = arr.size % window_samples
+        if rem:
+            arr = np.pad(arr, (0, window_samples - rem))
+        n_frames = arr.size // window_samples
+        probs = np.empty(n_frames, dtype=np.float32)
+
+        state = np.zeros((2, 1, 128), dtype=np.float32)
+        context = np.zeros((1, context_samples), dtype=np.float32)
+        sr_arr = np.array(sample_rate, dtype=np.int64)
+
+        for idx in range(n_frames):
+            frame = arr[idx * window_samples : (idx + 1) * window_samples].reshape(1, window_samples)
+            # Silero v5/v6 expects [context (64), frame (512)] = 576 samples at 16 kHz.
+            inp = np.concatenate((context, frame), axis=1).astype(np.float32, copy=False)
+            out, state = session.run(None, {"input": inp, "state": state, "sr": sr_arr})
+            probs[idx] = float(out[0, 0])
+            if context_samples > 0:
+                context = inp[:, -context_samples:]
+        return probs
+    finally:
+        del session
+        gc.collect()
+
+
+def plan_vad_chunks(
+    probs: np.ndarray,
+    n_samples: int,
+    *,
+    sample_rate: int = WHISPER_SAMPLE_RATE,
+    window_samples: int = 512,
+    threshold: float = DEFAULT_VAD_THRESHOLD,
+    neg_threshold: float = DEFAULT_VAD_NEG_THRESHOLD,
+    min_speech_sec: float = DEFAULT_VAD_MIN_SPEECH_SEC,
+    min_silence_sec: float = DEFAULT_VAD_MIN_SILENCE_SEC,
+    pad_sec: float = DEFAULT_VAD_PAD_SEC,
+    max_chunk_sec: float = DEFAULT_MAX_CHUNK_SEC,
+) -> list[tuple[int, int]]:
+    """Plan <=30 s vocal chunks from VAD probabilities using hysteresis and bounded merging."""
+    if probs.ndim != 1 or probs.size == 0 or n_samples <= 0:
+        return []
+    if isinstance(max_chunk_sec, bool) or not math.isfinite(max_chunk_sec) or not (1.0 < max_chunk_sec <= 30.0):
+        raise ValueError(f"max_chunk_sec must be in (1.0, 30.0], got {max_chunk_sec!r}")
+
+    min_speech_samples = max(window_samples, int(round(min_speech_sec * sample_rate)))
+    min_silence_samples = max(0, int(round(min_silence_sec * sample_rate)))
+    pad_samples = max(0, int(round(pad_sec * sample_rate)))
+    max_chunk_samples = max(window_samples, int(round(max_chunk_sec * sample_rate)))
+    min_split_samples = max(window_samples, int(round(0.55 * max_chunk_sec * sample_rate)))
+
+    raw_spans: list[tuple[int, int]] = []
+    in_speech = False
+    start_f = 0
+    for f_idx, prob in enumerate(probs):
+        p = float(prob)
+        if not in_speech and p >= threshold:
+            in_speech = True
+            start_f = f_idx
+        elif in_speech and p < neg_threshold:
+            in_speech = False
+            s = start_f * window_samples
+            e = min(n_samples, f_idx * window_samples)
+            if (e - s) >= min_speech_samples:
+                raw_spans.append((s, e))
+    if in_speech:
+        s = start_f * window_samples
+        e = min(n_samples, int(probs.size) * window_samples)
+        if (e - s) >= min_speech_samples:
+            raw_spans.append((s, e))
+
+    if not raw_spans:
+        return []
+
+    padded_spans = [
+        (max(0, s - pad_samples), min(n_samples, e + pad_samples))
+        for s, e in raw_spans
+    ]
+
+    # Merge short pauses only while the combined chunk fits under max_chunk_samples.
+    merged: list[list[int]] = []
+    for s, e in padded_spans:
+        if (
+            merged
+            and (s - merged[-1][1]) < min_silence_samples
+            and (max(merged[-1][1], e) - merged[-1][0]) <= max_chunk_samples
+        ):
+            merged[-1][1] = max(merged[-1][1], e)
+        else:
+            merged.append([s, e])
+
+    chunks: list[tuple[int, int]] = []
+    for s, e in merged:
+        cur = s
+        while (e - cur) > max_chunk_samples:
+            win_lo = cur + min_split_samples
+            win_hi = min(e, cur + max_chunk_samples)
+            fa = max(0, win_lo // window_samples)
+            fb = min(int(probs.size), max(fa + 1, win_hi // window_samples + 1))
+            best_f = fa + int(np.argmin(probs[fa:fb]))
+            split_at = min(win_hi, max(cur + window_samples, best_f * window_samples + window_samples // 2))
+            chunks.append((cur, split_at))
+            cur = split_at
+        if e > cur:
+            chunks.append((cur, e))
+    return chunks
+
+
 def plan_vocal_chunks(
     mono_audio: np.ndarray,
     *,
@@ -294,15 +498,86 @@ def _extract_language_code(token_ids: list[int], tokenizer: Any) -> str | None:
     return None
 
 
+def _select_whisper_dtype(torch_mod: Any) -> Any:
+    """Use bfloat16 on CPU when matmul works (keeps large-v3-turbo under ~2.5 GB RSS)."""
+    try:
+        probe = torch_mod.zeros((4, 4), dtype=torch_mod.bfloat16)
+        _ = probe @ probe
+        return torch_mod.bfloat16
+    except Exception:
+        return torch_mod.float32
+
+
+def _extract_whisper_segments(
+    generate_out: Any,
+    tokenizer: Any,
+    *,
+    chunk_start_sec: float,
+    chunk_end_sec: float,
+    duration_sec: float,
+    prev_end_sec: float,
+    detect_lang: bool,
+    detected_votes: Counter[str],
+) -> list[TranscriptSegment]:
+    """Convert Whisper generate() output (with or without timestamped segments) into TranscriptSegments."""
+    if isinstance(generate_out, dict) and "segments" in generate_out:
+        sequences = generate_out.get("sequences")
+        if detect_lang and sequences is not None and len(sequences) > 0:
+            seq_ids = [int(t) for t in sequences[0].tolist()]
+            det = _extract_language_code(seq_ids, tokenizer)
+            if det is not None:
+                detected_votes[det] += 1
+
+        raw_segs = generate_out["segments"][0] if generate_out["segments"] else []
+        out_segs: list[TranscriptSegment] = []
+        cursor = max(chunk_start_sec, prev_end_sec)
+        max_end = min(duration_sec, max(cursor, chunk_end_sec))
+
+        for seg in raw_segs:
+            toks = seg.get("tokens")
+            if toks is None:
+                continue
+            seq_ids = [int(t) for t in (toks.tolist() if hasattr(toks, "tolist") else toks)]
+            if detect_lang and not sequences:
+                det = _extract_language_code(seq_ids, tokenizer)
+                if det is not None:
+                    detected_votes[det] += 1
+            cleaned = clean_transcript_text(tokenizer.decode(seq_ids, skip_special_tokens=True))
+            if not cleaned:
+                continue
+            rel_start = float(seg.get("start", 0.0))
+            rel_end = float(seg.get("end", max_end - chunk_start_sec))
+            abs_start = min(max_end, max(cursor, chunk_start_sec + rel_start))
+            abs_end = min(max_end, max(abs_start, chunk_start_sec + rel_end))
+            out_segs.append(TranscriptSegment(text=cleaned, start_sec=abs_start, end_sec=abs_end))
+            cursor = abs_end
+        return out_segs
+
+    seq_tensor = generate_out.sequences[0] if hasattr(generate_out, "sequences") else generate_out[0]
+    seq = [int(t) for t in seq_tensor.tolist()]
+    if detect_lang:
+        det = _extract_language_code(seq, tokenizer)
+        if det is not None:
+            detected_votes[det] += 1
+    cleaned = clean_transcript_text(tokenizer.decode(seq, skip_special_tokens=True))
+    if not cleaned:
+        return []
+    abs_start = max(chunk_start_sec, prev_end_sec)
+    abs_end = min(duration_sec, max(abs_start, chunk_end_sec))
+    return [TranscriptSegment(text=cleaned, start_sec=abs_start, end_sec=abs_end)]
+
+
 def transcribe_vocals(
     audio_path: str | Path,
     work_dir: str | Path | None = None,
     *,
     language: str = "en",
     model_id: str = DEFAULT_ASR_MODEL,
+    vad_model: str | None = "auto",
     models_dir: str | Path | None = None,
     max_chunk_sec: float = DEFAULT_MAX_CHUNK_SEC,
     activity_dbfs: float = DEFAULT_ACTIVITY_DBFS,
+    num_beams: int = DEFAULT_NUM_BEAMS,
     num_threads: int = 2,
     max_duration_sec: float = MAX_DURATION_SEC,
     on_stage: Callable[[str, str], None] | None = None,
@@ -317,6 +592,8 @@ def transcribe_vocals(
         raise ValueError(f"unsupported language {language!r}; expected one of: {supported}")
     if isinstance(num_threads, bool) or not isinstance(num_threads, int) or not (1 <= num_threads <= 4):
         raise ValueError(f"num_threads must be an integer in 1..4, got {num_threads!r}")
+    if isinstance(num_beams, bool) or not isinstance(num_beams, int) or not (1 <= num_beams <= 10):
+        raise ValueError(f"num_beams must be an integer in 1..10, got {num_beams!r}")
     if isinstance(max_chunk_sec, bool) or not math.isfinite(max_chunk_sec) or not (1.0 < max_chunk_sec <= 30.0):
         raise ValueError(f"max_chunk_sec must be in (1.0, 30.0], got {max_chunk_sec!r}")
     if isinstance(activity_dbfs, bool) or not math.isfinite(activity_dbfs):
@@ -334,6 +611,8 @@ def transcribe_vocals(
         raise TranscribeError(str(exc)) from exc
     if spec.stage != "transcribe" or spec.asr is None:
         raise TranscribeError(f"model {model_id!r} has stage {spec.stage!r}, expected 'transcribe'")
+
+    resolved_vad = resolve_vad_model(vad_model, models_dir=models_dir)
 
     try:
         resolved = _validate_input_file(audio_path)
@@ -376,15 +655,39 @@ def transcribe_vocals(
     del raw
 
     target_sr = spec.asr.sample_rate
-    mono_16k = resample_mono(mono, orig_sr, target_sr)
+    mono_16k = normalize_asr_audio(resample_mono(mono, orig_sr, target_sr))
     del mono
 
-    chunks = plan_vocal_chunks(
-        mono_16k,
-        sample_rate=target_sr,
-        max_chunk_sec=max_chunk_sec,
-        activity_dbfs=activity_dbfs,
-    )
+    if resolved_vad is not None:
+        vad_spec = get_model_spec(resolved_vad)
+        assert vad_spec.vad is not None
+        _emit_stage("vad", f"Running voice activity detection ({resolved_vad})")
+        try:
+            vad_path = verify_model(resolved_vad, models_dir=models_dir)
+        except ModelError as exc:
+            raise TranscribeError(str(exc)) from exc
+        probs = detect_speech_probs_silero(
+            mono_16k,
+            vad_path,
+            sample_rate=vad_spec.vad.sample_rate,
+            window_samples=vad_spec.vad.window_samples,
+            context_samples=vad_spec.vad.context_samples,
+            num_threads=num_threads,
+        )
+        chunks = plan_vad_chunks(
+            probs,
+            mono_16k.size,
+            sample_rate=target_sr,
+            window_samples=vad_spec.vad.window_samples,
+            max_chunk_sec=max_chunk_sec,
+        )
+    else:
+        chunks = plan_vocal_chunks(
+            mono_16k,
+            sample_rate=target_sr,
+            max_chunk_sec=max_chunk_sec,
+            activity_dbfs=activity_dbfs,
+        )
 
     segments: list[TranscriptSegment] = []
     detected_votes: Counter[str] = Counter()
@@ -407,7 +710,9 @@ def transcribe_vocals(
         hf_logging.set_verbosity_error()
         torch.set_num_threads(num_threads)
 
-        _emit_stage("transcribe", f"Transcribing {len(chunks)} vocal chunks ({model_id}, {num_threads} threads)")
+        load_dtype = _select_whisper_dtype(torch)
+        dtype_label = str(load_dtype).split(".")[-1]
+        _emit_stage("load_model", f"Loading Whisper model ({model_id}, {dtype_label})")
         feature_extractor = WhisperFeatureExtractor.from_pretrained(str(model_dir), local_files_only=True)
         if (model_dir / "tokenizer.json").is_file():
             try:
@@ -416,27 +721,54 @@ def transcribe_vocals(
                 tokenizer = WhisperTokenizer.from_pretrained(str(model_dir), local_files_only=True)
         else:
             tokenizer = WhisperTokenizer.from_pretrained(str(model_dir), local_files_only=True)
-        model = WhisperForConditionalGeneration.from_pretrained(
-            str(model_dir),
-            local_files_only=True,
-            use_safetensors=True,
-        )
+        model_kwargs: dict[str, Any] = {
+            "local_files_only": True,
+            "use_safetensors": True,
+            "dtype": load_dtype,
+        }
+        if load_dtype == torch.bfloat16:
+            # PyTorch aarch64 CPU bfloat16 SDPA falls back to an unaccelerated scalar path (~370x slower).
+            model_kwargs["attn_implementation"] = "eager"
+        model = WhisperForConditionalGeneration.from_pretrained(str(model_dir), **model_kwargs)
         model.eval()
+        _emit_stage(
+            "transcribe",
+            f"Transcribing {len(chunks)} vocal chunks ({model_id}, {dtype_label}, {num_threads} threads)",
+        )
 
         try:
             total_chunks = len(chunks)
             if on_progress is not None:
                 on_progress("transcribe", 0, total_chunks)
 
+            if hasattr(model.generation_config, "max_length"):
+                model.generation_config.max_length = None
+
             has_lang_map = bool(getattr(model.generation_config, "lang_to_id", None))
+            has_timestamps = getattr(model.generation_config, "no_timestamps_token_id", None) is not None
             max_target_pos = int(getattr(model.config, "max_target_positions", 448) or 448)
             max_new_tokens = max(1, min(224, max_target_pos - 8))
-            gen_kwargs: dict[str, Any] = {"max_new_tokens": max_new_tokens, "do_sample": False}
+
+            gen_kwargs: dict[str, Any] = {
+                "max_new_tokens": max_new_tokens,
+                "num_beams": num_beams,
+                "temperature": DEFAULT_TEMPERATURES,
+                "compression_ratio_threshold": DEFAULT_COMPRESSION_RATIO_THRESHOLD,
+                "logprob_threshold": DEFAULT_LOGPROB_THRESHOLD,
+                "condition_on_prev_tokens": False,
+            }
+            if has_timestamps:
+                gen_kwargs["return_timestamps"] = True
+                gen_kwargs["return_segments"] = True
+                gen_kwargs["no_speech_threshold"] = DEFAULT_NO_SPEECH_THRESHOLD
+            else:
+                gen_kwargs["return_timestamps"] = False
             if has_lang_map:
                 gen_kwargs["task"] = "transcribe"
                 if lang != "auto":
                     gen_kwargs["language"] = lang
 
+            prev_end_sec = 0.0
             with torch.inference_mode():
                 for idx, (start_s, end_s) in enumerate(chunks):
                     seg_audio = np.ascontiguousarray(mono_16k[start_s:end_s], dtype=np.float32)
@@ -444,26 +776,21 @@ def transcribe_vocals(
                         seg_audio,
                         sampling_rate=target_sr,
                         return_tensors="pt",
-                    )["input_features"]
-                    out_ids = model.generate(feats, **gen_kwargs)
-                    seq = [int(t) for t in out_ids[0].tolist()]
-                    if lang == "auto":
-                        det = _extract_language_code(seq, tokenizer)
-                        if det is not None:
-                            detected_votes[det] += 1
-
-                    raw_text = tokenizer.decode(seq, skip_special_tokens=True)
-                    cleaned = clean_transcript_text(raw_text)
-                    if cleaned:
-                        start_sec = start_s / target_sr
-                        end_sec = min(duration_sec, max(start_sec, end_s / target_sr))
-                        segments.append(
-                            TranscriptSegment(
-                                text=cleaned,
-                                start_sec=start_sec,
-                                end_sec=end_sec,
-                            )
-                        )
+                    )["input_features"].to(dtype=model.dtype)
+                    generate_out = model.generate(feats, **gen_kwargs)
+                    chunk_segs = _extract_whisper_segments(
+                        generate_out,
+                        tokenizer,
+                        chunk_start_sec=start_s / target_sr,
+                        chunk_end_sec=end_s / target_sr,
+                        duration_sec=duration_sec,
+                        prev_end_sec=prev_end_sec,
+                        detect_lang=(lang == "auto"),
+                        detected_votes=detected_votes,
+                    )
+                    if chunk_segs:
+                        segments.extend(chunk_segs)
+                        prev_end_sec = chunk_segs[-1].end_sec
                     if on_progress is not None:
                         on_progress("transcribe", idx + 1, total_chunks)
         finally:

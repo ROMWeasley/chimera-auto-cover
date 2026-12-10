@@ -13,11 +13,16 @@ import soundfile as sf
 from chimera_cover.align import (
     ALIGNMENT_SCHEMA_VERSION,
     AlignedWord,
+    AlignmentDiagnostics,
     AlignmentError,
+    AlignmentWindow,
     LyricsAlignment,
     TargetWord,
     align_lyrics,
+    compute_active_frame_mask,
     ctc_forced_align,
+    ctc_forced_align_windowed,
+    diagnose_alignment,
     load_alignment,
     load_lyrics_file,
     prepare_lyric_targets,
@@ -447,3 +452,115 @@ def test_align_rejects_bad_inputs_and_security_violations(
 
     with pytest.raises(AlignmentError, match="URLs"):
         load_lyrics_file("file:///etc/passwd")
+
+
+def test_prepare_lyric_targets_apostrophes_and_numbers() -> None:
+    en_targets = prepare_lyric_targets("'hello' 'em watchin' mak'em 24 100", EN_VOCAB, language="en")
+    assert [w.text for w in en_targets] == [
+        "hello", "'em", "watchin'", "mak'em", "twenty", "four", "one", "hundred"
+    ]
+    assert [w.normalized for w in en_targets[:4]] == ["HELLO", "'EM", "WATCHIN'", "MAK'EM"]
+
+    de_targets = prepare_lyric_targets("24 100", DE_VOCAB, language="de")
+    assert [w.text for w in de_targets] == ["vierundzwanzig", "einhundert"]
+
+
+def test_score_ctc_emissions_exact_cnn_frames_and_quiet_znorm(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache_dir = tmp_path / "models"
+    bundle_dir = _create_synthetic_wav2vec2_bundle(cache_dir, monkeypatch)
+
+    # 30.0 s at 16 kHz = 480_000 samples -> exactly 1500 frames across multiple chunks.
+    sr = 16_000
+    n_samples = sr * 30
+    audio = np.zeros(n_samples, dtype=np.float32)
+    t_seg = np.arange(sr * 5, dtype=np.float32) / sr
+    audio[0 : sr * 5] = 0.5 * np.sin(2.0 * np.pi * 220.0 * t_seg)
+    # Near-silent bleed chunk in the middle should not blow up when chunk-normalized.
+    audio[sr * 10 : sr * 20] = 1e-4 * np.sin(2.0 * np.pi * 110.0 * np.arange(sr * 10, dtype=np.float32) / sr)
+
+    lp_multi = score_ctc_emissions(
+        audio,
+        bundle_dir,
+        num_threads=1,
+        chunk_sec=10.0,
+        overlap_sec=1.0,
+    )
+    assert lp_multi.shape == (1500, len(EN_VOCAB))
+
+
+def test_ctc_forced_align_windowed_anchors_across_omitted_hooks() -> None:
+    # 500 frames * 0.02s = 10.0s: word 1 sung at 0.2..1.0s, word 2 sung at 8.0..8.8s, omitted hook in middle.
+    frame_dur = 0.02
+    n_frames = 500
+    frame_tokens = [0] * n_frames
+    for f in range(10, 20):
+        frame_tokens[f] = EN_VOCAB["H"]
+    for f in range(20, 30):
+        frame_tokens[f] = EN_VOCAB["I"]
+    for f in range(400, 415):
+        frame_tokens[f] = EN_VOCAB["N"]
+    for f in range(415, 430):
+        frame_tokens[f] = EN_VOCAB["O"]
+    lp = _make_emissions(frame_tokens, len(EN_VOCAB), peak_prob=0.90)
+
+    w1 = prepare_lyric_targets("HI", EN_VOCAB)
+    w2 = prepare_lyric_targets("NO", EN_VOCAB)
+    win1 = AlignmentWindow(text="HI", start_sec=0.0, end_sec=1.5)
+    win2 = AlignmentWindow(text="NO", start_sec=7.8, end_sec=9.2)
+
+    words = ctc_forced_align_windowed(
+        lp,
+        [(win1, w1), (win2, w2)],
+        blank_id=0,
+        frame_duration_sec=frame_dur,
+        duration_sec=10.0,
+        word_delim_id=4,
+    )
+    assert [w.text for w in words] == ["HI", "NO"]
+    assert words[0].start_sec == pytest.approx(0.20, abs=0.04)
+    assert words[0].end_sec == pytest.approx(0.60, abs=0.04)
+    assert words[1].start_sec == pytest.approx(8.00, abs=0.04)
+    assert words[1].end_sec == pytest.approx(8.60, abs=0.04)
+
+
+def test_diagnose_alignment_and_json_roundtrip(tmp_path: Path) -> None:
+    sr = 16_000
+    audio = np.zeros(sr * 2, dtype=np.float32)
+    t = np.arange(sr, dtype=np.float32) / sr
+    audio[0:sr] = 0.25 * np.sin(2.0 * np.pi * 220.0 * t)
+    mask = compute_active_frame_mask(audio, sample_rate=sr, n_frames=100, frame_duration_sec=0.02)
+    assert int(np.sum(mask)) == 50
+
+    words = [
+        AlignedWord(text="a", normalized="A", start_sec=0.0, end_sec=0.02, confidence=0.10, line_index=0),
+        AlignedWord(text="b", normalized="B", start_sec=0.02, end_sec=0.04, confidence=0.20, line_index=0),
+        AlignedWord(text="c", normalized="C", start_sec=0.04, end_sec=0.06, confidence=0.30, line_index=0),
+    ]
+    diag = diagnose_alignment(words, active_mask=mask, frame_duration_sec=0.02, windowed=True)
+    assert diag.windowed is True
+    assert diag.low_confidence_words == 2
+    assert diag.short_words == 3
+    assert diag.active_frame_coverage is not None and diag.active_frame_coverage < 0.10
+    assert len(diag.warnings) == 3
+
+    al = LyricsAlignment(
+        source_path="/tmp/vocals.wav",
+        language="en",
+        model_id="wav2vec2-en",
+        duration_sec=2.0,
+        words=words,
+        mean_confidence=diag.mean_confidence,
+        diagnostics=diag,
+    )
+    out = save_alignment(al, tmp_path / "al.json")
+    loaded = load_alignment(out)
+    assert loaded.diagnostics is not None
+    assert loaded.diagnostics.mean_confidence == pytest.approx(diag.mean_confidence, abs=1e-4)
+    assert loaded.diagnostics.low_confidence_words == diag.low_confidence_words
+    assert loaded.diagnostics.short_words == diag.short_words
+    assert loaded.diagnostics.active_frame_coverage == pytest.approx(diag.active_frame_coverage, abs=1e-4)
+    assert loaded.diagnostics.windowed == diag.windowed
+    assert loaded.diagnostics.warnings == diag.warnings

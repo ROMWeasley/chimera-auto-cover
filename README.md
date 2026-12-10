@@ -18,9 +18,9 @@ Work in progress: media ingest, stem separation, pitch/expression tracking, offl
 | Component | Files | Role |
 |---|---|---|
 | Ingest & Remux | `src/chimera_cover/ingest.py` | Hardened `ffprobe`/`ffmpeg` audio extraction and video remuxing (`-protocol_whitelist file`) |
-| Models & Separation | `src/chimera_cover/models.py`, `separate.py` | HTTPS-allowlisted SHA-256 model downloads and offline MDX-Net ONNX stem separation |
+| Models & Separation | `src/chimera_cover/models.py`, `models_catalog.py`, `separate.py` | HTTPS-allowlisted SHA-256 model downloads and offline MDX-Net ONNX stem separation |
 | Pitch & Expression | `src/chimera_cover/pitch.py`, `analyze.py` | Streamed `swift-f0` continuous 100 Hz F0, Viterbi octave repair, LPC formant/body detection, and breath/pressure curves |
-| ASR & Alignment | `src/chimera_cover/transcribe.py`, `align.py` | Offline CPU Whisper transcription and Wav2Vec2 CTC Viterbi forced alignment (`EN`/`DE`) |
+| ASR & Alignment | `src/chimera_cover/transcribe.py`, `align.py`, `align_text.py` | Offline Silero VAD + Whisper transcription and anchored Wav2Vec2 CTC Viterbi forced alignment (`EN`/`DE`) |
 | G2P & IPA | `src/chimera_cover/phonetics.py`, `g2p_en.py`, `g2p_de.py` | CHIMERA IPA normalizer, pinned BSD-2-Clause `cmudict.dict` + MIT EN/DE G2P and syllabifiers |
 | Timeline Planner | `src/chimera_cover/plan.py` | Phrase grouping, syllable timing weights, pitch sampling, and `SongIR` v1 builder |
 | SongIR & Renderer | `src/chimera_cover/ir.py`, `render.py`, `crates/chimera-render/` | Versioned `SongIR` v1 schema and deterministic Rust `chimera` synthesis + `.tele` export |
@@ -49,8 +49,9 @@ uv run chimera-cover ingest input.mp4 ./work
 uv run chimera-cover models download uvr-mdx-voc-ft
 uv run chimera-cover separate ./work/audio_48k.wav ./work  # add --lead-only for harmonies or --no-dereverb to skip FoxJoy de-reverb
 uv run chimera-cover analyze ./work/vocals.wav ./work --vocalise-ir ./work/vocalise_ir.json
-uv run chimera-cover models download whisper-base
-uv run chimera-cover transcribe ./work/vocals.wav ./work --lang en
+uv run chimera-cover models download silero-vad
+uv run chimera-cover models download whisper-large-v3-turbo
+uv run chimera-cover transcribe ./work/vocals.wav ./work --lang en --align  # anchored alignment when --align is set
 uv run chimera-cover models download wav2vec2-en
 uv run chimera-cover align ./work/vocals.wav ./work/lyrics.txt ./work --lang en
 uv run chimera-cover models download cmudict-en
