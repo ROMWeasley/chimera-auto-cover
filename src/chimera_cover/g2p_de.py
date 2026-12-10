@@ -8,8 +8,10 @@ import unicodedata
 from chimera_cover.ir import Segment, Syllable
 from chimera_cover.phonetics import (
     PhoneticsError,
+    expand_integer_words,
     is_chimera_vowel,
     normalize_syllable,
+    parse_vocalization_syllables,
     split_lyrics_phrases,
     split_word_spelling,
     syllabify_segments,
@@ -93,8 +95,64 @@ _SEPARABLE_SP_ST_PREFIXES = (
     "um",
     "zu",
 )
-# Words starting with be-/ge-/er- + st/sp where the prefix is part of the stem, not a morpheme boundary.
-_NON_PREFIX_ST_SP_STEMS = ("best", "gest", "erst", "gesp")
+# Non-prefix stems beginning with `be-/ge-/er- + st/sp` where the cluster is not a morpheme boundary.
+_NON_PREFIX_ST_SP_EXACT: frozenset[str] = frozenset(
+    {
+        "best",
+        "beste",
+        "bester",
+        "bestes",
+        "besten",
+        "bestem",
+        "bestens",
+        "bestie",
+        "bestien",
+        "bestseller",
+        "geste",
+        "gesten",
+        "gestern",
+        "gestrig",
+        "gestrige",
+        "gestrigen",
+        "gestriger",
+        "gestriges",
+        "gestik",
+        "gestikulieren",
+        "erst",
+        "erste",
+        "erster",
+        "erstes",
+        "ersten",
+        "erstem",
+        "erstens",
+        "erstmal",
+        "erstmals",
+        "erstling",
+        "erstklassig",
+        "gespenst",
+        "gespenster",
+        "gespenstern",
+        "gespenstisch",
+        "gespenstische",
+        "gespenstischen",
+    }
+)
+_NON_PREFIX_COMPOUND_PREFIXES: tuple[str, ...] = (
+    "bestzeit",
+    "bestleistung",
+    "bestpreis",
+    "bestnote",
+    "bestmarke",
+    "bestform",
+    "erstausgabe",
+    "ersthilfe",
+    "ersthelfer",
+    "erstsemester",
+    "erstwagen",
+    "erstwahl",
+    "vorgestern",
+    "übergestern",
+)
 
 _SPELLING_VOWELS = frozenset("aeiouyäöü")
 _BACK_VOWELS_ORTHO = frozenset("aou")
@@ -166,56 +224,22 @@ _CLOSED_CLASS: dict[str, tuple[tuple[str, int], ...]] = {
     "weg": (("v", 0), ("e", 1), ("k", 0)),
     "mond": (("m", 0), ("o", 1), ("n", 0), ("t", 0)),
     "bist": (("b", 0), ("ɪ", 1), ("s", 0), ("t", 0)),
+    # Common singing loanwords & interjections in German pop lyrics.
+    "yeah": (("j", 0), ("æ", 1)),
+    "hey": (("h", 0), ("eɪ", 1)),
+    "okay": (("o", 0), ("k", 0), ("eɪ", 1)),
+    "ok": (("o", 0), ("k", 0), ("eɪ", 1)),
+    "baby": (("b", 0), ("eɪ", 1), ("b", 0), ("i", 0)),
+    "yo": (("j", 0), ("o", 1)),
+    "cool": (("k", 0), ("u̝", 1), ("l", 0)),
+    "show": (("ʃ", 0), ("o", 1)),
+    "beat": (("b", 0), ("i", 1), ("t", 0)),
+    "oh": (("o", 1),),
+    "ah": (("a", 1),),
+    "uh": (("u̝", 1),),
 }
 
-_DE_ONES = (
-    "null",
-    "eins",
-    "zwei",
-    "drei",
-    "vier",
-    "fünf",
-    "sechs",
-    "sieben",
-    "acht",
-    "neun",
-    "zehn",
-    "elf",
-    "zwölf",
-    "dreizehn",
-    "vierzehn",
-    "fünfzehn",
-    "sechzehn",
-    "siebzehn",
-    "achtzehn",
-    "neunzehn",
-)
-_DE_TENS = (
-    "",
-    "",
-    "zwanzig",
-    "dreißig",
-    "vierzig",
-    "fünfzig",
-    "sechzig",
-    "siebzig",
-    "achtzig",
-    "neunzig",
-)
-
-_DE_WORD_RE = re.compile(r"[A-Za-zÄÖÜäöüß0-9][A-Za-zÄÖÜäöüß0-9'\-]*")
-
-
-def _int_to_german_word(value: int) -> str:
-    if value < 20:
-        return _DE_ONES[value]
-    if value < 100:
-        tens, rem = divmod(value, 10)
-        if rem == 0:
-            return _DE_TENS[tens]
-        unit = "ein" if rem == 1 else _DE_ONES[rem]
-        return f"{unit}und{_DE_TENS[tens]}"
-    return " ".join(_DE_ONES[int(ch)] for ch in str(value))
+_DE_WORD_RE = re.compile(r"'?[A-Za-zÄÖÜäöüß0-9][A-Za-zÄÖÜäöüß0-9'\-]*")
 
 
 def _has_vowel_earlier(word: str, idx: int) -> bool:
@@ -251,18 +275,22 @@ def _is_long_vowel_context(word: str, after_idx: int) -> bool:
     return cons_run <= 1
 
 
+def _is_non_prefix_st_sp_word(word: str) -> bool:
+    return word in _NON_PREFIX_ST_SP_EXACT or word.startswith(_NON_PREFIX_COMPOUND_PREFIXES)
+
+
 def _is_sp_st_onset(word: str, idx: int) -> bool:
     """Return True if `sp`/`st` at idx sits at a word or prefix-stem onset (`ʃp`/`ʃt`)."""
     if idx == 0:
         return True
-    if any(word.startswith(stem) for stem in _NON_PREFIX_ST_SP_STEMS):
+    if _is_non_prefix_st_sp_word(word):
         return False
     prefix = word[:idx]
     return prefix in _INSEPARABLE_PREFIXES or prefix in _SEPARABLE_SP_ST_PREFIXES
 
 
 def _match_inseparable_prefix(word: str) -> str | None:
-    if any(word.startswith(stem) for stem in _NON_PREFIX_ST_SP_STEMS):
+    if _is_non_prefix_st_sp_word(word):
         return None
     for prefix in _INSEPARABLE_PREFIXES:
         if word.startswith(prefix) and len(word) > len(prefix) + 1:
@@ -279,10 +307,13 @@ def german_word_to_segments(word: str) -> list[Segment]:
     if not clean:
         return []
 
+    voc_syls = parse_vocalization_syllables(normalized, language="de")
+    if voc_syls is not None:
+        return [seg for syl in voc_syls for seg in (*syl.onset, syl.nucleus, *syl.coda)]
+
     if clean.isdigit():
-        expanded = _int_to_german_word(int(clean))
         segs: list[Segment] = []
-        for token in expanded.split():
+        for token in expand_integer_words(int(clean), language="de"):
             segs.extend(german_word_to_segments(token))
         return segs
 
@@ -530,9 +561,12 @@ class GermanG2P:
 
     def word_to_segments(self, word: str) -> list[Segment]:
         """Convert one German word (with optional hyphens) into pre-syllable Segments."""
-        clean = unicodedata.normalize("NFC", word).strip()
+        clean = unicodedata.normalize("NFC", word).replace("\u2019", "'").replace("\u2018", "'").strip()
         if not clean:
             return []
+        voc_syls = parse_vocalization_syllables(clean, language="de")
+        if voc_syls is not None:
+            return [seg for syl in voc_syls for seg in (*syl.onset, syl.nucleus, *syl.coda)]
         if "-" in clean:
             segs: list[Segment] = []
             for part in clean.split("-"):
@@ -546,6 +580,10 @@ class GermanG2P:
         normalized_word = unicodedata.normalize("NFC", word).replace("\u2019", "'").replace("\u2018", "'").strip()
         if not normalized_word:
             return []
+
+        voc_syls = parse_vocalization_syllables(normalized_word, language="de")
+        if voc_syls is not None:
+            return voc_syls
 
         parts = [p for p in normalized_word.split("-") if p] or [normalized_word]
         out: list[Syllable] = []
@@ -614,8 +652,9 @@ class GermanG2P:
         if not isinstance(text, str):
             raise PhoneticsError("lyrics text must be a string")
 
+        normalized_text = unicodedata.normalize("NFC", text).replace("\u2019", "'").replace("\u2018", "'")
         out: list[Syllable] = []
-        for chunk in split_lyrics_phrases(text):
+        for chunk in split_lyrics_phrases(normalized_text):
             if chunk and chunk[0] in ".,;:!?\n":
                 if out:
                     out[-1].phrase_end = True

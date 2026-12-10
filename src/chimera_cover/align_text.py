@@ -11,6 +11,8 @@ from typing import Any
 
 import numpy as np
 
+from chimera_cover.phonetics import expand_integer_words
+
 LOW_CONFIDENCE_WARN_THRESHOLD = 0.45
 WORD_LOW_CONFIDENCE_THRESHOLD = 0.25
 SHORT_WORD_SEC = 0.040
@@ -23,19 +25,6 @@ _TOKEN_SPLIT_RE = re.compile(r"[\s\u2010-\u2015-]+")
 _OUTER_PUNCT = ",.!?;:\"()[]{}«»„“”‚…—–~*_/\\|"
 _APOSTROPHE_TRANS = str.maketrans({"\u2019": "'", "\u2018": "'", "`": "'"})
 _APOSTROPHES = frozenset({"'", "\u2019", "\u2018", "`"})
-
-_EN_ONES = (
-    "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
-    "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen",
-    "seventeen", "eighteen", "nineteen",
-)
-_EN_TENS = ("", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety")
-_DE_ONES = (
-    "null", "eins", "zwei", "drei", "vier", "fünf", "sechs", "sieben", "acht", "neun",
-    "zehn", "elf", "zwölf", "dreizehn", "vierzehn", "fünfzehn", "sechzehn",
-    "siebzehn", "achtzehn", "neunzehn",
-)
-_DE_TENS = ("", "", "zwanzig", "dreißig", "vierzig", "fünfzig", "sechzig", "siebzig", "achtzig", "neunzig")
 
 
 class AlignmentError(RuntimeError):
@@ -100,48 +89,7 @@ def _strip_outer_punct(piece: str) -> str:
 
 def _expand_integer_words(value: int, language: str = "en") -> list[str]:
     """Expand a non-negative integer into pronounceable EN or DE words."""
-    if value < 0:
-        return []
-    lang = language.strip().lower()
-    if lang == "de":
-        if value < 20:
-            return [_DE_ONES[value]]
-        if value < 100:
-            tens, rem = divmod(value, 10)
-            if rem == 0:
-                return [_DE_TENS[tens]]
-            unit = "ein" if rem == 1 else _DE_ONES[rem]
-            return [f"{unit}und{_DE_TENS[tens]}"]
-        if value < 1000:
-            hundreds, rem = divmod(value, 100)
-            prefix = "ein" if hundreds == 1 else _DE_ONES[hundreds]
-            word = f"{prefix}hundert"
-            return [word, *_expand_integer_words(rem, "de")] if rem else [word]
-        if value < 10_000:
-            thousands, rem = divmod(value, 1000)
-            prefix = "ein" if thousands == 1 else _DE_ONES[thousands]
-            word = f"{prefix}tausend"
-            return [word, *_expand_integer_words(rem, "de")] if rem else [word]
-        return [_DE_ONES[int(ch)] for ch in str(value)]
-
-    if value < 20:
-        return [_EN_ONES[value]]
-    if value < 100:
-        tens, rem = divmod(value, 10)
-        return [_EN_TENS[tens]] + ([_EN_ONES[rem]] if rem else [])
-    if value < 1000:
-        hundreds, rem = divmod(value, 100)
-        out = [_EN_ONES[hundreds], "hundred"]
-        if rem:
-            out.extend(_expand_integer_words(rem, "en"))
-        return out
-    if value < 10_000:
-        thousands, rem = divmod(value, 1000)
-        out = [_EN_ONES[thousands], "thousand"]
-        if rem:
-            out.extend(_expand_integer_words(rem, "en"))
-        return out
-    return [_EN_ONES[int(ch)] for ch in str(value)]
+    return expand_integer_words(value, language=language)
 
 
 def _normalize_word_chars(

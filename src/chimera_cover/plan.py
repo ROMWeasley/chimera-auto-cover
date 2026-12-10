@@ -6,7 +6,7 @@ import json
 import math
 import statistics
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from chimera_cover.align import AlignedWord, LyricsAlignment, load_alignment
@@ -29,7 +29,12 @@ from chimera_cover.ir import (
     _require_unit,
     save_song_ir,
 )
-from chimera_cover.phonetics import CHIMERA_DIPHTHONGS, SUPPORTED_G2P_LANGUAGES
+from chimera_cover.phonetics import (
+    CHIMERA_DIPHTHONGS,
+    CHIMERA_VOWELS,
+    SUPPORTED_G2P_LANGUAGES,
+    is_vocalization_word,
+)
 from chimera_cover.pitch import FORMANT_SEMITONE_SCALE_EXP, estimate_body_mix
 
 # Neutral anatomical body presets kept constant per vocal stem to preserve .tele FDTD geometry.
@@ -47,6 +52,23 @@ SILENCE_GAP_MIN_SEC = 0.18
 SILENCE_PRESSURE_THRESHOLD = 2.0
 SILENCE_RMS_DBFS_THRESHOLD = -50.0
 MIN_WORD_SLOT_SEC = 0.02
+MIN_SYLLABLE_FLOOR_SEC = 0.020
+SUNG_CONSONANT_SCALE = 0.8
+DEFAULT_CONSONANT_DUR_SEC = 0.070
+DEFAULT_ONSET_SHARE = 0.55
+FAST_NOTE_ONSET_SHARE = 0.50
+FAST_NOTE_THRESHOLD_SEC = 0.14
+VOICE_LAG_ASPIRATED_STOP_SEC = 0.035
+VOICE_LAG_AFFRICATE_SEC = 0.030
+VOICE_LAG_VOICELESS_FRICATIVE_SEC = 0.025
+MAX_TAIL_EXTENSION_SEC = 0.55
+PHRASE_TAIL_CLEARANCE_SEC = 0.12
+TAIL_PRESSURE_THRESHOLD_CMH2O = 4.8
+TAIL_RMS_FLOOR_DBFS = -42.0
+TAIL_MAX_UNVOICED_BRIDGE_FRAMES = 2
+MELISMA_MIN_SYLLABLE_SEC = 0.35
+MELISMA_MIN_NOTE_SEC = 0.12
+MELISMA_MIN_SEMITONE_STEP = 1.5
 MAX_DURATION_MISMATCH_SEC = 2.0
 MAX_SEMITONES_SHIFT = 24.0
 MIN_MIDI = 24.0
@@ -54,6 +76,52 @@ MAX_MIDI = 108.0
 DEFAULT_FALLBACK_MIDI = 60.0
 MAX_ANALYSIS_JSON_BYTES = 64 * 1024 * 1024
 MAX_ALIGNMENT_JSON_BYTES = 16 * 1024 * 1024
+
+# Baseline consonant durations (seconds) mirrored from CHIMERA `inventory.rs` before 0.8x sung scaling.
+_CHIMERA_CONSONANT_DUR_SEC: dict[str, float] = {
+    "p": 0.085,
+    "b": 0.070,
+    "t": 0.075,
+    "t̪": 0.075,
+    "d": 0.060,
+    "k": 0.080,
+    "g": 0.070,
+    "ʔ": 0.060,
+    "m": 0.075,
+    "n": 0.070,
+    "ŋ": 0.080,
+    "f": 0.110,
+    "θ": 0.110,
+    "s": 0.120,
+    "ʃ": 0.120,
+    "ç": 0.120,
+    "x": 0.120,
+    "χ": 0.120,
+    "h": 0.090,
+    "v": 0.080,
+    "ð": 0.070,
+    "z": 0.090,
+    "ʒ": 0.090,
+    "ʁ": 0.090,
+    "ɦ": 0.080,
+    "ts": 0.140,
+    "pf": 0.140,
+    "dz": 0.120,
+    "tʃ": 0.150,
+    "dʒ": 0.130,
+    "w": 0.060,
+    "ɹ": 0.065,
+    "l": 0.065,
+    "l̪": 0.065,
+    "j": 0.055,
+    "ɫ": 0.075,
+    "ɾ": 0.025,
+    "r": 0.110,
+    "ʀ": 0.110,
+}
+_ASPIRATED_STOP_IPAS = frozenset({"p", "t", "k", "t̪"})
+_VOICELESS_AFFRICATE_IPAS = frozenset({"tʃ", "ts", "pf"})
+_VOICELESS_FRICATIVE_IPAS = frozenset({"f", "θ", "s", "ʃ", "ç", "x", "χ", "h"})
 
 
 class PlanError(RuntimeError):
@@ -345,17 +413,98 @@ def estimate_tempo(
     return round(float(statistics.median(best_cluster)), 1), round(float(onsets[0]), 4)
 
 
+def estimate_onset_duration_sec(syl: Syllable) -> float:
+    """Estimate pre-vocalic onset consonant duration in seconds matching CHIMERA sung scaling."""
+    total = 0.0
+    for seg in syl.onset:
+        if seg.dur is not None:
+            total += seg.dur
+        else:
+            total += _CHIMERA_CONSONANT_DUR_SEC.get(seg.ipa, DEFAULT_CONSONANT_DUR_SEC) * SUNG_CONSONANT_SCALE
+    return round(total, 4)
+
+
+def compute_voice_lag_sec(syl: Syllable, slot_dur_sec: float) -> float | None:
+    """Compute CHIMERA voice_lag for voiceless stops/affricates/fricatives so vowels hit the beat."""
+    if syl.melisma is True or not syl.onset or slot_dur_sec <= MIN_SYLLABLE_FLOOR_SEC:
+        return None
+    last = syl.onset[-1]
+    prev_ipa = syl.onset[-2].ipa if len(syl.onset) >= 2 else ""
+
+    if last.ipa in _ASPIRATED_STOP_IPAS and last.aspirated is not False and prev_ipa not in ("s", "ʃ"):
+        raw, cap = VOICE_LAG_ASPIRATED_STOP_SEC, 0.35 * slot_dur_sec
+    elif last.ipa in _VOICELESS_AFFRICATE_IPAS:
+        raw, cap = VOICE_LAG_AFFRICATE_SEC, 0.35 * slot_dur_sec
+    elif last.ipa in _VOICELESS_FRICATIVE_IPAS:
+        raw, cap = VOICE_LAG_VOICELESS_FRICATIVE_SEC, 0.30 * slot_dur_sec
+    else:
+        return None
+
+    lag = round(min(raw, cap), 4)
+    return lag if lag >= 0.005 else None
+
+
+def extend_phrase_final_end_sec(
+    analysis: VocalAnalysis,
+    word_end_sec: float,
+    *,
+    max_end_sec: float,
+) -> float:
+    """Extend a phrase-final CTC word end into contiguous trailing voiced vocal frames."""
+    if max_end_sec <= word_end_sec:
+        return round(word_end_sec, 4)
+
+    f0_track = analysis.frames.f0_hz
+    if not f0_track:
+        return round(word_end_sec, 4)
+
+    hop_sec = _frame_hop_sec(analysis)
+    limit_sec = min(max_end_sec, word_end_sec + MAX_TAIL_EXTENSION_SEC)
+    start_idx = max(0, int(math.floor(word_end_sec / hop_sec)))
+    end_idx = min(len(f0_track), int(math.floor(limit_sec / hop_sec)))
+    if end_idx <= start_idx:
+        return round(word_end_sec, 4)
+
+    pressure = analysis.frames.pressure_cmh2o
+    rms = analysis.rms_dbfs
+    last_active_idx: int | None = None
+    unvoiced_run = 0
+
+    for idx in range(start_idx, end_idx):
+        energetic = math.isfinite(f0_track[idx]) and f0_track[idx] > 0.0
+        if energetic and pressure is not None and idx < len(pressure):
+            energetic = pressure[idx] > TAIL_PRESSURE_THRESHOLD_CMH2O
+        if energetic and rms and idx < len(rms):
+            energetic = rms[idx] > TAIL_RMS_FLOOR_DBFS
+
+        if energetic:
+            last_active_idx = idx
+            unvoiced_run = 0
+        else:
+            unvoiced_run += 1
+            if unvoiced_run > TAIL_MAX_UNVOICED_BRIDGE_FRAMES:
+                break
+
+    if last_active_idx is None:
+        return round(word_end_sec, 4)
+    extended = min(limit_sec, (last_active_idx + 1) * hop_sec)
+    return round(max(word_end_sec, extended), 4)
+
+
 def _build_syllable_durations(
     slot_dur: float,
     weights: list[float],
 ) -> list[float]:
-    """Split slot_dur across syllables proportionally while keeping exact slot sum."""
+    """Split slot_dur across syllables proportionally while keeping physical vowel floors."""
     n = len(weights)
     if n == 1:
-        return [round(max(0.001, slot_dur), 4)]
+        return [round(max(MIN_SYLLABLE_FLOOR_SEC, slot_dur), 4)]
 
-    # Reserve at least 0.001 s per syllable so SungNote.beats always stays > 0.
-    min_floor = 0.001
+    # Use CHIMERA's 20 ms physical vowel floor when the slot fits; compress gracefully if tighter.
+    if slot_dur >= n * MIN_SYLLABLE_FLOOR_SEC:
+        min_floor = MIN_SYLLABLE_FLOOR_SEC
+    else:
+        min_floor = max(0.001, round(slot_dur / n, 4))
     effective_slot = max(slot_dur, n * min_floor)
     total_w = sum(weights)
     durs: list[float] = []
@@ -374,6 +523,89 @@ def _build_syllable_durations(
             durs[max_idx] = round(durs[max_idx] - deficit, 4)
         durs.append(min_floor)
     return durs
+
+
+def split_melisma_notes(
+    syl: Syllable,
+    start_sec: float,
+    dur_sec: float,
+    analysis: VocalAnalysis,
+    *,
+    semitones: float,
+    allow_melisma: bool,
+) -> list[SungNote]:
+    """Split a sustained open syllable across distinct DetectedNote pitches when present."""
+    base_midi = sample_span_midi(analysis, start_sec, start_sec + dur_sec)
+    base_shifted = round(min(MAX_MIDI, max(MIN_MIDI, base_midi + semitones)), 3)
+
+    if not allow_melisma or dur_sec < MELISMA_MIN_SYLLABLE_SEC or not analysis.notes:
+        return [SungNote(midi=base_shifted, beats=round(dur_sec, 4), syl=syl)]
+
+    end_sec = start_sec + dur_sec
+    clipped: list[tuple[float, float, float]] = []
+    for note in sorted(analysis.notes, key=lambda n: n.start_sec):
+        ov_start = max(start_sec, note.start_sec)
+        ov_end = min(end_sec, note.end_sec)
+        if clipped and ov_start < clipped[-1][1]:
+            ov_start = clipped[-1][1]
+        if (ov_end - ov_start) >= MELISMA_MIN_NOTE_SEC:
+            clipped.append((ov_start, ov_end, note.midi))
+
+    if len(clipped) < 2:
+        return [SungNote(midi=base_shifted, beats=round(dur_sec, 4), syl=syl)]
+
+    merged: list[tuple[float, float, float]] = [clipped[0]]
+    for seg_start, seg_end, seg_midi in clipped[1:]:
+        prev_start, prev_end, prev_midi = merged[-1]
+        if abs(seg_midi - prev_midi) < MELISMA_MIN_SEMITONE_STEP:
+            prev_w = prev_end - prev_start
+            cur_w = seg_end - seg_start
+            avg_midi = ((prev_midi * prev_w) + (seg_midi * cur_w)) / max(1e-6, prev_w + cur_w)
+            merged[-1] = (prev_start, seg_end, avg_midi)
+        else:
+            merged.append((seg_start, seg_end, seg_midi))
+
+    if len(merged) < 2:
+        return [SungNote(midi=base_shifted, beats=round(dur_sec, 4), syl=syl)]
+
+    # Partition [start_sec, end_sec] seamlessly across merged pitches with exact duration sum.
+    boundaries: list[float] = [start_sec]
+    for idx in range(len(merged) - 1):
+        mid = 0.5 * (merged[idx][1] + merged[idx + 1][0])
+        boundaries.append(mid)
+    boundaries.append(end_sec)
+
+    span_durs: list[float] = []
+    for idx in range(len(merged) - 1):
+        span_durs.append(max(MIN_SYLLABLE_FLOOR_SEC, round(boundaries[idx + 1] - boundaries[idx], 4)))
+    residual = round(dur_sec - sum(span_durs), 4)
+    if residual < MIN_SYLLABLE_FLOOR_SEC:
+        return [SungNote(midi=base_shifted, beats=round(dur_sec, 4), syl=syl)]
+    span_durs.append(residual)
+
+    orig_word_end = syl.word_end
+    orig_coda = list(syl.coda)
+    notes_out: list[SungNote] = []
+    for idx, ((_a, _b, midi), span_dur) in enumerate(zip(merged, span_durs, strict=True)):
+        shifted_midi = round(min(MAX_MIDI, max(MIN_MIDI, midi + semitones)), 3)
+        is_first = idx == 0
+        is_last = idx == len(merged) - 1
+        # CHIMERA `plan_song` reads `melisma` note's own `nucleus.ipa`, so clone parent nucleus.
+        mel_syl = Syllable(
+            text=syl.text if is_first else "~",
+            onset=list(syl.onset) if is_first else [],
+            nucleus=replace(syl.nucleus),
+            coda=orig_coda if is_last else [],
+            melisma=None if is_first else True,
+            word_end=orig_word_end if is_last else False,
+            phrase_end=False,
+            nasal_lead=syl.nasal_lead if is_last else None,
+            closing=syl.closing if is_last else None,
+            voice_lag=syl.voice_lag if is_first else None,
+            onset_share=syl.onset_share if is_first else None,
+        )
+        notes_out.append(SungNote(midi=shifted_midi, beats=span_dur, syl=mel_syl))
+    return notes_out
 
 
 def build_song_ir(
@@ -445,43 +677,89 @@ def build_song_ir(
     total_syllables = 0
     prev_phrase_end = 0.0
 
-    for group in phrase_groups:
+    for g_idx, group in enumerate(phrase_groups):
         word_syllables = [(word, syllables_by_word_id[id(word)]) for word in group]
         if not word_syllables:
             continue
 
-        # Lock phrase start to aligned start_sec while preventing overlap with the prior phrase.
+        # Lock t0_sec directly to aligned word.start_sec (CTC already lands ~20 ms late;
+        # `voice_lag` on voiceless onsets compensates VOT without introducing global lag).
         t0_sec = round(max(prev_phrase_end, word_syllables[0][0].start_sec), 4)
         if t0_sec >= analysis.duration_sec:
             continue
         cursor = t0_sec
         notes: list[SungNote] = []
 
+        if g_idx + 1 < len(phrase_groups):
+            next_first_word = phrase_groups[g_idx + 1][0]
+            next_first_syl = syllables_by_word_id[id(next_first_word)][0]
+            next_acoustic_start = next_first_word.start_sec
+            tail_clearance = max(
+                PHRASE_TAIL_CLEARANCE_SEC,
+                estimate_onset_duration_sec(next_first_syl) + 0.04,
+            )
+        else:
+            next_acoustic_start = analysis.duration_sec
+            tail_clearance = 0.0
+
         for w_idx, (word, syls) in enumerate(word_syllables):
             is_last_word = w_idx == len(word_syllables) - 1
-            target_end = min(analysis.duration_sec, word.end_sec)
+            word_core_end = min(analysis.duration_sec, word.end_sec)
             if not is_last_word:
                 next_start = word_syllables[w_idx + 1][0].start_sec
-                slot_dur = next_start - cursor
-                if slot_dur < MIN_WORD_SLOT_SEC:
-                    slot_dur = max(MIN_WORD_SLOT_SEC, target_end - cursor)
+                total_slot_dur = next_start - cursor
+                if total_slot_dur < MIN_WORD_SLOT_SEC:
+                    total_slot_dur = max(MIN_WORD_SLOT_SEC, word_core_end - cursor)
+                core_dur = min(total_slot_dur, max(MIN_WORD_SLOT_SEC, word_core_end - cursor))
             else:
-                slot_dur = max(MIN_WORD_SLOT_SEC, target_end - cursor)
+                max_tail_end = (
+                    analysis.duration_sec
+                    if g_idx == len(phrase_groups) - 1
+                    else max(word_core_end, next_acoustic_start - tail_clearance)
+                )
+                extended_end = extend_phrase_final_end_sec(
+                    analysis,
+                    word_core_end,
+                    max_end_sec=max_tail_end,
+                )
+                core_dur = max(MIN_WORD_SLOT_SEC, word_core_end - cursor)
+                total_slot_dur = max(core_dur, extended_end - cursor)
 
+            # Allocate multi-syllable durations inside the aligned word core before appending any trailing gap.
             weights = syllable_duration_weights(syls, is_phrase_final=is_last_word)
-            durs = _build_syllable_durations(slot_dur, weights)
+            durs = _build_syllable_durations(core_dur, weights)
+            trailing_ext = round(max(0.0, total_slot_dur - sum(durs)), 4)
+            if trailing_ext > 0.0:
+                durs[-1] = round(durs[-1] + trailing_ext, 4)
 
+            is_voc = is_vocalization_word(word.text, language=lang)
             for s_idx, (syl, dur) in enumerate(zip(syls, durs, strict=True)):
                 syl_start = cursor
-                syl_end = cursor + dur
-                midi = sample_span_midi(analysis, syl_start, syl_end)
-                shifted_midi = round(min(MAX_MIDI, max(MIN_MIDI, midi + cfg.semitones)), 3)
-
                 syl.word_end = s_idx == len(syls) - 1
                 syl.phrase_end = False
-                notes.append(SungNote(midi=shifted_midi, beats=dur, syl=syl))
-                cursor += dur
-                total_syllables += 1
+                syl.voice_lag = compute_voice_lag_sec(syl, dur)
+
+                if notes and (syl.onset or notes[-1].syl.coda):
+                    syl.onset_share = (
+                        FAST_NOTE_ONSET_SHARE
+                        if notes[-1].beats < FAST_NOTE_THRESHOLD_SEC
+                        else DEFAULT_ONSET_SHARE
+                    )
+                else:
+                    syl.onset_share = None
+
+                allow_melisma = is_voc or (not syl.coda and syl.nucleus.ipa in CHIMERA_VOWELS)
+                emitted_notes = split_melisma_notes(
+                    syl,
+                    syl_start,
+                    dur,
+                    analysis,
+                    semitones=cfg.semitones,
+                    allow_melisma=allow_melisma,
+                )
+                notes.extend(emitted_notes)
+                cursor = round(cursor + sum(n.beats for n in emitted_notes), 4)
+                total_syllables += len(emitted_notes)
 
         if notes:
             notes[-1].syl.phrase_end = True

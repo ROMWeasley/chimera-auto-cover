@@ -16,9 +16,13 @@ from chimera_cover.cli import main as cli_main
 from chimera_cover.ir import BodyMix, FrameTracks, Segment, Syllable, load_song_ir
 from chimera_cover.phonetics import validate_chimera_syllable
 from chimera_cover.plan import (
+    PHRASE_TAIL_CLEARANCE_SEC,
     PlanConfig,
     PlanError,
     build_song_ir,
+    compute_voice_lag_sec,
+    estimate_onset_duration_sec,
+    extend_phrase_final_end_sec,
     group_words_into_phrases,
     resolve_voice_body,
     sample_span_midi,
@@ -187,6 +191,7 @@ def test_syllable_weights_and_zero_phrase_drift() -> None:
     assert res.phrase_count == 1
     phrase = res.song_ir.phrases[0]
 
+    # Multi-word phrase with irregular word start times must keep zero cumulative drift.
     elapsed = 0.0
     note_idx = 0
     for word in words:
@@ -492,3 +497,163 @@ def test_plan_reevaluates_auto_body_after_transposition() -> None:
     # Explicit preset/override still wins over auto re-evaluation.
     res_fixed = build_song_ir(low_analysis, alignment, config=PlanConfig(voice_preset="low", semitones=12.0))
     assert res_fixed.song_ir.voice.body == BodyMix(female=0.0, child=0.0)
+
+
+def test_articulation_voice_lag_onset_share_and_onset_clearance(tmp_path: Path) -> None:
+    dict_path = tmp_path / "cmudict.dict"
+    dict_path.write_text(
+        "TIME T AY1 M\nEYE AY1\nSTAR S T AA1 R\nGO G OW1\n",
+        encoding="utf-8",
+    )
+    analysis = _synthetic_analysis(duration_sec=3.0)
+
+    # t0_sec locks directly to word.start_sec (no forward shift), while voice_lag handles VOT.
+    align_cons = LyricsAlignment(
+        source_path="synthetic_vocals.wav",
+        language="en",
+        model_id="wav2vec2-en",
+        duration_sec=3.0,
+        words=[
+            _word("time", 0.20, 0.50),
+            _word("star", 0.54, 0.80),
+            _word("go", 0.84, 1.10),
+        ],
+        mean_confidence=0.95,
+    )
+    res_cons = build_song_ir(analysis, align_cons, dict_path=dict_path)
+    p0 = res_cons.song_ir.phrases[0]
+    assert p0.t0_sec == pytest.approx(0.20, abs=1e-4)
+    assert p0.notes[0].syl.voice_lag is not None and p0.notes[0].syl.voice_lag > 0.0
+    assert p0.notes[0].syl.onset_share is None
+    # "star" has unaspirated /t/ after /s/, so no voice_lag, yet non-initial onset_share is set.
+    assert p0.notes[1].syl.voice_lag is None
+    assert p0.notes[1].syl.onset_share is not None
+    # "go" has voiced stop /g/, so no voice_lag, with onset_share set.
+    assert p0.notes[2].syl.voice_lag is None
+    assert p0.notes[2].syl.onset_share is not None
+
+    # Vowel-initial word has zero onset duration and zero voice_lag.
+    align_vowel = LyricsAlignment(
+        source_path="synthetic_vocals.wav",
+        language="en",
+        model_id="wav2vec2-en",
+        duration_sec=3.0,
+        words=[_word("eye", 0.20, 0.50)],
+        mean_confidence=0.95,
+    )
+    res_vowel = build_song_ir(analysis, align_vowel, dict_path=dict_path)
+    p_v = res_vowel.song_ir.phrases[0]
+    assert p_v.t0_sec == pytest.approx(0.20, abs=1e-4)
+    assert p_v.notes[0].syl.voice_lag is None
+    assert estimate_onset_duration_sec(p_v.notes[0].syl) == 0.0
+
+    # Pure helper bounds check for ultra-short slot and tight tail thresholds.
+    short_syl = Syllable(text="ta", onset=[Segment(ipa="t")], nucleus=Segment(ipa="ɑ", stress=1))
+    assert compute_voice_lag_sec(short_syl, 0.015) is None
+    assert estimate_onset_duration_sec(short_syl) > 0.0
+
+    low_press = _synthetic_analysis(
+        duration_sec=1.5,
+        f0_hz=[220.0] * 150,
+        pressure_cmh2o=[3.5] * 150,
+        rms_dbfs=[-30.0] * 150,
+    )
+    assert extend_phrase_final_end_sec(low_press, 0.50, max_end_sec=1.20) == pytest.approx(0.50, abs=1e-4)
+
+    low_rms = _synthetic_analysis(
+        duration_sec=1.5,
+        f0_hz=[220.0] * 150,
+        pressure_cmh2o=[7.0] * 150,
+        rms_dbfs=[-45.0] * 150,
+    )
+    assert extend_phrase_final_end_sec(low_rms, 0.50, max_end_sec=1.20) == pytest.approx(0.50, abs=1e-4)
+
+
+def test_pre_gap_multisyllable_splitting_and_voiced_tail_extension() -> None:
+    # 300 frames = 3.0 s; phrase 0 ends acoustically at 0.50 s, followed by voiced tail to 0.90 s,
+    # silence over [0.90, 1.50 s], and phrase 1 starting at 1.50 s.
+    n_frames = 300
+    f0 = [0.0] * n_frames
+    pressure = [0.0] * n_frames
+    for idx in range(15, 90):
+        f0[idx] = 220.0
+        pressure[idx] = 8.5
+    for idx in range(150, 220):
+        f0[idx] = 240.0
+        pressure[idx] = 8.5
+
+    analysis = _synthetic_analysis(duration_sec=3.0, f0_hz=f0, pressure_cmh2o=pressure)
+
+    # Pure tail helper test: stops before silence and respects max_end_sec.
+    assert extend_phrase_final_end_sec(analysis, 0.50, max_end_sec=1.38) == pytest.approx(0.90, abs=0.01)
+    assert extend_phrase_final_end_sec(analysis, 0.50, max_end_sec=0.70) == pytest.approx(0.70, abs=0.01)
+
+    # 2-syllable word ("water" 0.20..0.38) followed by 0.22 s intra-phrase gap before "now" (0.60..0.75)
+    # and a trailing voiced tail past 0.75 s up to 0.90 s.
+    alignment = LyricsAlignment(
+        source_path="synthetic_vocals.wav",
+        language="en",
+        model_id="wav2vec2-en",
+        duration_sec=3.0,
+        words=[
+            _word("water", 0.20, 0.38),
+            _word("now", 0.60, 0.75),
+            _word("shine", 1.50, 1.90),
+        ],
+        mean_confidence=0.95,
+    )
+    res = build_song_ir(analysis, alignment)
+    assert res.phrase_count == 2
+    p0, p1 = res.song_ir.phrases
+    assert len(p0.notes) == 3  # wa + ter + now
+
+    # Syllable 1 ("wa") stays inside the word core [0.20, 0.38] without absorbing the 0.22 s pause.
+    assert p0.notes[0].beats < 0.14
+    # Syllable 2 ("ter") absorbs the gap so "now" still lands on its vowel beat.
+    assert p0.notes[1].beats > 0.20
+
+    # Phrase-final "now" extends into the voiced tail [0.75, 0.90] while preserving clearance before phrase 1.
+    p0_end = p0.t0_sec + sum(n.beats for n in p0.notes)
+    assert p0_end > 0.85
+    assert p0_end <= 1.50 - PHRASE_TAIL_CLEARANCE_SEC + 1e-3
+    assert p1.t0_sec >= p0_end
+
+
+def test_melisma_splitting_on_sustained_vocalization_and_render(tmp_path: Path) -> None:
+    analysis = _synthetic_analysis(
+        duration_sec=2.0,
+        f0_hz=[261.63] * 80 + [329.63] * 60 + [0.0] * 60,
+        notes=[
+            DetectedNote(start_sec=0.20, end_sec=0.60, pitch_hz=261.63, midi=60.0),
+            DetectedNote(start_sec=0.60, end_sec=1.05, pitch_hz=329.63, midi=64.0),
+            DetectedNote(start_sec=1.05, end_sec=1.45, pitch_hz=392.00, midi=67.0),
+        ],
+    )
+    alignment = LyricsAlignment(
+        source_path="synthetic_vocals.wav",
+        language="en",
+        model_id="wav2vec2-en",
+        duration_sec=2.0,
+        words=[_word("ooooh", 0.20, 1.40)],
+        mean_confidence=0.95,
+    )
+    res = build_song_ir(analysis, alignment)
+    assert res.phrase_count == 1
+    notes = res.song_ir.phrases[0].notes
+    assert len(notes) == 3
+    assert notes[0].syl.melisma is None
+    assert notes[0].syl.word_end is False
+    assert all(n.syl.melisma is True for n in notes[1:])
+    assert all(n.syl.nucleus.ipa == "u̝" for n in notes)
+    assert notes[-1].syl.word_end is True
+    assert notes[-1].syl.phrase_end is True
+    assert sum(n.beats for n in notes) == pytest.approx(1.20, abs=0.02)
+
+    out_wav = tmp_path / "melisma_render.wav"
+    from chimera_cover.render import render_song_ir
+
+    render_song_ir(res.song_ir, out_wav)
+    samples, sr = sf.read(out_wav, dtype="float32")
+    assert sr == 48_000
+    assert np.all(np.isfinite(samples))
+    assert float(np.sqrt(np.mean(samples.astype(np.float64) ** 2))) > 0.005

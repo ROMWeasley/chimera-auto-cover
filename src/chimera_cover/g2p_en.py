@@ -11,8 +11,10 @@ from chimera_cover.ir import Segment, Syllable
 from chimera_cover.models import DEFAULT_LEXICON_MODELS, ModelError, model_local_status, verify_model
 from chimera_cover.phonetics import (
     PhoneticsError,
+    expand_integer_words,
     is_chimera_vowel,
     normalize_syllable,
+    parse_vocalization_syllables,
     split_lyrics_phrases,
     split_word_spelling,
     syllabify_segments,
@@ -146,41 +148,81 @@ _HOMOGRAPHS: dict[str, str] = {
 
 # Compact irregular-word fallback so OOV mode still sings common English words naturally.
 _FALLBACK_EXCEPTIONS: dict[str, str] = {
+    "'em": "AH0 M",
     "a": "AH0",
+    "ah": "AA1",
     "an": "AE1 N",
     "are": "AA1 R",
+    "be": "B IY1",
     "by": "B AY1",
     "come": "K AH1 M",
     "could": "K UH1 D",
     "do": "D UW1",
     "done": "D AH1 N",
+    "eight": "EY1 T",
+    "eighteen": "EY0 T IY1 N",
+    "eighty": "EY1 T IY0",
+    "eleven": "IH0 L EH1 V AH0 N",
     "eye": "AY1",
     "eyes": "AY1 Z",
+    "fifteen": "F IH0 F T IY1 N",
+    "fifty": "F IH1 F T IY0",
+    "five": "F AY1 V",
+    "forty": "F AO1 R T IY0",
+    "four": "F AO1 R",
+    "fourteen": "F AO0 R T IY1 N",
     "give": "G IH1 V",
     "gone": "G AO1 N",
     "have": "HH AE1 V",
+    "he": "HH IY1",
     "heart": "HH AA1 R T",
+    "hey": "HH EY1",
+    "hundred": "HH AH1 N D R AH0 D",
     "i": "AY1",
     "know": "N OW1",
     "light": "L AY1 T",
     "love": "L AH1 V",
+    "make": "M EY1 K",
+    "me": "M IY1",
     "my": "M AY1",
     "night": "N AY1 T",
+    "nine": "N AY1 N",
+    "nineteen": "N AY0 N T IY1 N",
+    "ninety": "N AY1 N T IY0",
     "none": "N AH1 N",
     "of": "AH1 V",
+    "oh": "OW1",
     "one": "W AH1 N",
+    "ooh": "UW1",
     "said": "S EH1 D",
+    "seven": "S EH1 V AH0 N",
+    "seventeen": "S EH0 V AH0 N T IY1 N",
+    "seventy": "S EH1 V AH0 N T IY0",
+    "she": "SH IY1",
     "should": "SH UH1 D",
+    "six": "S IH1 K S",
+    "sixteen": "S IH0 K S T IY1 N",
+    "sixty": "S IH1 K S T IY0",
     "some": "S AH1 M",
+    "take": "T EY1 K",
+    "ten": "T EH1 N",
     "the": "DH AH0",
     "their": "DH EH1 R",
     "there": "DH EH1 R",
     "they": "DH EY1",
+    "thirteen": "TH ER0 T IY1 N",
+    "thirty": "TH ER1 T IY0",
     "though": "DH OW1",
+    "thousand": "TH AW1 Z AH0 N D",
+    "three": "TH R IY1",
     "through": "TH R UW1",
     "to": "T UW1",
+    "twelve": "T W EH1 L V",
+    "twenty": "T W EH1 N T IY0",
     "two": "T UW1",
+    "uh": "AH1",
     "was": "W AA1 Z",
+    "we": "W IY1",
     "were": "W ER1",
     "what": "W AH1 T",
     "where": "W EH1 R",
@@ -188,38 +230,24 @@ _FALLBACK_EXCEPTIONS: dict[str, str] = {
     "why": "W AY1",
     "world": "W ER1 L D",
     "would": "W UH1 D",
+    "yeah": "Y AE1",
     "you": "Y UW1",
     "your": "Y AO1 R",
+    "zero": "Z IH1 R OW0",
+}
+
+_IRREGULAR_NT: dict[str, str] = {
+    "won't": "W OW1 N T",
+    "can't": "K AE1 N T",
+    "don't": "D OW1 N T",
+    "ain't": "EY1 N T",
+    "shan't": "SH AE1 N T",
 }
 
 _SIBILANTS = frozenset({"s", "z", "ʃ", "ʒ", "tʃ", "dʒ"})
 _VOICELESS_OBSTRUENTS = frozenset({"p", "t", "k", "f", "θ"})
 _ALT_KEY_RE = re.compile(r"\(\d+\)$")
-_WORD_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9'\-]*")
-
-_ONES = (
-    "zero",
-    "one",
-    "two",
-    "three",
-    "four",
-    "five",
-    "six",
-    "seven",
-    "eight",
-    "nine",
-    "ten",
-    "eleven",
-    "twelve",
-    "thirteen",
-    "fourteen",
-    "fifteen",
-    "sixteen",
-    "seventeen",
-    "eighteen",
-    "nineteen",
-)
-_TENS = ("", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety")
+_WORD_TOKEN_RE = re.compile(r"'?[A-Za-z0-9][A-Za-z0-9'\-]*")
 
 # Longest-match context-sensitive English letter-to-sound rules (MIT).
 # Context classes: `#` word boundary, `V` vowel letter, `C` consonant letter.
@@ -391,27 +419,6 @@ def arpabet_to_segments(phones: str) -> list[Segment]:
     return out
 
 
-def _int_to_english_words(value: int) -> list[str]:
-    if value < 20:
-        return [_ONES[value]]
-    if value < 100:
-        tens, rem = divmod(value, 10)
-        return [_TENS[tens]] + ([_ONES[rem]] if rem else [])
-    if value < 1000:
-        hundreds, rem = divmod(value, 100)
-        out = [_ONES[hundreds], "hundred"]
-        if rem:
-            out.extend(_int_to_english_words(rem))
-        return out
-    if value < 10_000:
-        thousands, rem = divmod(value, 1000)
-        out = [_ONES[thousands], "thousand"]
-        if rem:
-            out.extend(_int_to_english_words(rem))
-        return out
-    return [_ONES[int(ch)] for ch in str(value)]
-
-
 def _is_spell_vowel(ch: str | None) -> bool:
     return ch is not None and ch in "aeiouy"
 
@@ -430,7 +437,7 @@ def _match_ctx(word: str, idx: int, ctx: str, direction: int) -> bool:
             if not _is_spell_vowel(ch):
                 return False
         elif expected == "C":
-            if ch is None or _is_spell_vowel(ch):
+            if ch is None or not ch.isalpha() or _is_spell_vowel(ch):
                 return False
         elif ch != expected:
             return False
@@ -445,8 +452,12 @@ def english_oov_to_segments(word: str) -> list[Segment]:
         return []
     if clean.isdigit():
         segs: list[Segment] = []
-        for num_word in _int_to_english_words(int(clean)):
-            segs.extend(english_oov_to_segments(num_word))
+        for num_word in expand_integer_words(int(clean), language="en"):
+            fallback = _FALLBACK_EXCEPTIONS.get(num_word)
+            if fallback is not None:
+                segs.extend(arpabet_to_segments(fallback))
+            else:
+                segs.extend(english_oov_to_segments(num_word))
         return segs
 
     phones: list[str] = []
@@ -470,7 +481,11 @@ def english_oov_to_segments(word: str) -> list[Segment]:
                 continue
             if not _match_ctx(clean, i + len(grapheme), post, 1):
                 continue
-            if ipa_seq:
+            if grapheme == "e" and post == "#" and ipa_seq == "":
+                # Only silence trailing `-e` when an earlier vowel exists; short CV words (`he`, `me`) keep /i/.
+                if not any(is_chimera_vowel(p) for p in phones):
+                    phones.append("i")
+            elif ipa_seq:
                 phones.extend(ipa_seq.split(" "))
             i += len(grapheme)
             matched = True
@@ -557,19 +572,107 @@ class EnglishG2P:
             return self._lexicon[key]
         return _FALLBACK_EXCEPTIONS.get(key)
 
+    def _lookup_ing_to_in(self, base_stem: str) -> list[Segment] | None:
+        entry = self._lookup_entry(base_stem + "ing")
+        if entry is None:
+            return None
+        segs = arpabet_to_segments(entry)
+        if segs and segs[-1].ipa == "ŋ":
+            segs[-1] = Segment(ipa="n", stress=segs[-1].stress)
+        return segs
+
+    def _resolve_apostrophe_oov(self, clean: str) -> list[Segment] | None:
+        if clean in _IRREGULAR_NT:
+            return arpabet_to_segments(_IRREGULAR_NT[clean])
+
+        if clean.endswith("n't") and len(clean) > 3:
+            stem_segs = self.word_to_segments(clean[:-3])
+            if stem_segs:
+                if not is_chimera_vowel(stem_segs[-1].ipa):
+                    stem_segs.append(Segment(ipa="ə", stress=0))
+                stem_segs.extend([Segment(ipa="n", stress=0), Segment(ipa="t", stress=0)])
+                return stem_segs
+
+        clitic_tails: tuple[tuple[str, list[str], list[str]], ...] = (
+            ("'ve", ["v"], ["ə", "v"]),
+            ("'ll", ["l"], ["ə", "l"]),
+            ("'d", ["d"], ["ə", "d"]),
+            ("'re", ["ɹ"], ["ɚ"]),
+            ("'m", ["m"], ["ə", "m"]),
+        )
+        for suffix, after_vowel, after_cons in clitic_tails:
+            if clean.endswith(suffix) and len(clean) > len(suffix):
+                stem_segs = self.word_to_segments(clean[: -len(suffix)])
+                if stem_segs:
+                    tail = after_vowel if is_chimera_vowel(stem_segs[-1].ipa) else after_cons
+                    stem_segs.extend(Segment(ipa=ipa, stress=0) for ipa in tail)
+                    return stem_segs
+
+        parts = [p for p in clean.split("'") if p]
+        if len(parts) >= 2:
+            segs: list[Segment] = []
+            for idx, part in enumerate(parts):
+                if idx > 0 and part == "em":
+                    segs.extend([Segment(ipa="ə", stress=0), Segment(ipa="m", stress=0)])
+                elif idx > 0 and part in ("in", "n"):
+                    segs.extend(
+                        [Segment(ipa="ɪ", stress=0), Segment(ipa="n", stress=0)]
+                        if part == "in"
+                        else [Segment(ipa="ə", stress=0), Segment(ipa="n", stress=0)]
+                    )
+                elif idx == 0 and self._lookup_entry(part) is None and not _is_spell_vowel(part[-1]):
+                    # Recover clipped stems before `'em`/`'in` (`mak'em` -> `make`).
+                    magic_e = self._lookup_entry(part + "e")
+                    if magic_e is not None:
+                        segs.extend(arpabet_to_segments(magic_e))
+                    else:
+                        segs.extend(self.word_to_segments(part))
+                else:
+                    segs.extend(self.word_to_segments(part))
+            return segs
+        return None
+
     def word_to_segments(self, word: str) -> list[Segment]:
         """Convert one English word (preserving full vowels for singing) to Segments."""
         lower = word.replace("\u2019", "'").replace("\u2018", "'").lower().strip()
+        if not lower:
+            return []
+
+        voc_syls = parse_vocalization_syllables(lower, language="en")
+        if voc_syls is not None:
+            return [seg for syl in voc_syls for seg in (*syl.onset, syl.nucleus, *syl.coda)]
+
+        # Check exact key before stripping boundary apostrophes so CMUdict `'em` and `-in'` entries hit.
+        entry = self._lookup_entry(lower)
+        if entry is not None:
+            return arpabet_to_segments(entry)
+
+        if lower.endswith("in'") and len(lower) >= 4:
+            in_segs = self._lookup_ing_to_in(lower[:-3])
+            if in_segs is not None:
+                return in_segs
+
         clean = lower.strip("'")
         if not clean:
             return []
+
+        if clean.isdigit():
+            segs: list[Segment] = []
+            for num_word in expand_integer_words(int(clean), language="en"):
+                segs.extend(self.word_to_segments(num_word))
+            return segs
 
         entry = self._lookup_entry(clean)
         if entry is not None:
             return arpabet_to_segments(entry)
 
+        if clean.endswith("in") and len(clean) >= 5:
+            in_segs = self._lookup_ing_to_in(clean[:-2])
+            if in_segs is not None:
+                return in_segs
+
         if "-" in clean:
-            segs: list[Segment] = []
+            segs = []
             for part in clean.split("-"):
                 if part:
                     segs.extend(self.word_to_segments(part))
@@ -588,6 +691,11 @@ class EnglishG2P:
                 _append_possessive_s(segs)
                 return segs
 
+        if "'" in clean:
+            apostrophe_segs = self._resolve_apostrophe_oov(clean)
+            if apostrophe_segs is not None:
+                return apostrophe_segs
+
         return english_oov_to_segments(clean)
 
     def word_to_syllables(self, word: str) -> list[Syllable]:
@@ -595,6 +703,10 @@ class EnglishG2P:
         normalized_word = word.replace("\u2019", "'").replace("\u2018", "'").strip()
         if not normalized_word:
             return []
+
+        voc_syls = parse_vocalization_syllables(normalized_word, language="en")
+        if voc_syls is not None:
+            return voc_syls
 
         parts = [p for p in normalized_word.split("-") if p] or [normalized_word]
         out: list[Syllable] = []
@@ -656,8 +768,9 @@ class EnglishG2P:
         if not isinstance(text, str):
             raise PhoneticsError("lyrics text must be a string")
 
+        normalized_text = text.replace("\u2019", "'").replace("\u2018", "'")
         out: list[Syllable] = []
-        for chunk in split_lyrics_phrases(text):
+        for chunk in split_lyrics_phrases(normalized_text):
             if chunk and chunk[0] in ".,;:!?\n":
                 if out:
                     out[-1].phrase_end = True
