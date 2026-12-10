@@ -122,3 +122,12 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
+
+---
+
+## pyloudnorm
+
+Repository: https://github.com/csteinmetz1/pyloudnorm  
+License: MIT
+
+Loudness metering and LUFS normalization in post-DSP mixing use `pyloudnorm` (ITU-R BS.1770-4 integrated loudness implementation by Christian Steinmetz).
