@@ -8,9 +8,13 @@ import subprocess
 import tempfile
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Literal
+
+
+class ProcessCancelledError(RuntimeError):
+    """Raised when a streaming subprocess is aborted via should_cancel."""
 
 
 @dataclass(slots=True)
@@ -37,6 +41,8 @@ def run_streaming_subprocess(
     stream: Literal["stdout", "stderr"],
     timeout_sec: float,
     on_line: Callable[[str], None] | None = None,
+    env: Mapping[str, str] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
     max_tail_lines: int = 40,
     max_other_bytes: int = 65_536,
 ) -> StreamingProcessResult:
@@ -59,6 +65,7 @@ def run_streaming_subprocess(
             stdin=subprocess.DEVNULL,
             stdout=stdout_arg,
             stderr=stderr_arg,
+            env=dict(env) if env is not None else None,
             bufsize=0,
         )
         pipe = proc.stdout if stream == "stdout" else proc.stderr
@@ -78,6 +85,10 @@ def run_streaming_subprocess(
                     on_line(text)
 
             while True:
+                if should_cancel is not None and should_cancel():
+                    _kill_and_wait(proc)
+                    raise ProcessCancelledError(f"subprocess cancelled: {cmd[0]}")
+
                 remaining = deadline - time.monotonic()
                 if remaining <= 0.0:
                     _kill_and_wait(proc)
@@ -98,6 +109,10 @@ def run_streaming_subprocess(
                     line_bytes = bytes(buf[:nl_idx])
                     del buf[: nl_idx + 1]
                     _emit(line_bytes)
+
+            if should_cancel is not None and should_cancel():
+                _kill_and_wait(proc)
+                raise ProcessCancelledError(f"subprocess cancelled: {cmd[0]}")
 
             if buf:
                 _emit(bytes(buf))

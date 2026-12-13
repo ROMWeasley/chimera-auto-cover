@@ -195,10 +195,50 @@ class MixResult:
             "vocal_gain_applied_db": self.vocal_gain_applied_db,
             "master_lufs": self.master_lufs,
             "master_gain_applied_db": self.master_gain_applied_db,
-            "peak_dbfs": self.peak_dbfs,
-            "rms_dbfs": self.rms_dbfs,
+            "peak_dbfs": self.peak_dbfs if math.isfinite(self.peak_dbfs) else None,
+            "rms_dbfs": self.rms_dbfs if math.isfinite(self.rms_dbfs) else None,
+            "stats": self.stats.to_dict(),
             "elapsed_sec": self.elapsed_sec,
         }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> MixResult:
+        raw_peak = data.get("peak_dbfs")
+        raw_rms = data.get("rms_dbfs")
+        stats_raw = data.get("stats")
+        if isinstance(stats_raw, dict):
+            stats = AudioStats.from_dict(stats_raw)
+        else:
+            stats = AudioStats(
+                duration_sec=float(data["duration_sec"]),
+                sample_rate=int(data["sample_rate"]),
+                channels=2,
+                peak_dbfs=float("-inf") if raw_peak is None else float(raw_peak),
+                rms_dbfs=float("-inf") if raw_rms is None else float(raw_rms),
+                active_ratio=0.0,
+            )
+        return cls(
+            output_path=Path(data["output_path"]),
+            sample_rate=int(data["sample_rate"]),
+            num_samples=int(data["num_samples"]),
+            duration_sec=float(data["duration_sec"]),
+            vocal_lufs_before=(
+                None if data.get("vocal_lufs_before") is None else float(data["vocal_lufs_before"])
+            ),
+            vocal_lufs_after=(
+                None if data.get("vocal_lufs_after") is None else float(data["vocal_lufs_after"])
+            ),
+            reference_lufs=(
+                None if data.get("reference_lufs") is None else float(data["reference_lufs"])
+            ),
+            vocal_gain_applied_db=float(data["vocal_gain_applied_db"]),
+            master_lufs=(None if data.get("master_lufs") is None else float(data["master_lufs"])),
+            master_gain_applied_db=float(data["master_gain_applied_db"]),
+            peak_dbfs=float("-inf") if raw_peak is None else float(raw_peak),
+            rms_dbfs=float("-inf") if raw_rms is None else float(raw_rms),
+            stats=stats,
+            elapsed_sec=float(data["elapsed_sec"]),
+        )
 
 
 def _rbj_biquad_sos(

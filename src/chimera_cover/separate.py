@@ -11,6 +11,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import onnxruntime as ort
@@ -60,6 +61,32 @@ class AudioStats:
     rms_dbfs: float
     active_ratio: float
     file_size_bytes: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "duration_sec": float(self.duration_sec),
+            "sample_rate": int(self.sample_rate),
+            "channels": int(self.channels),
+            "peak_dbfs": float(self.peak_dbfs) if math.isfinite(self.peak_dbfs) else None,
+            "rms_dbfs": float(self.rms_dbfs) if math.isfinite(self.rms_dbfs) else None,
+            "active_ratio": float(self.active_ratio),
+            "file_size_bytes": self.file_size_bytes,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> AudioStats:
+        raw_peak = data.get("peak_dbfs")
+        raw_rms = data.get("rms_dbfs")
+        raw_size = data.get("file_size_bytes")
+        return cls(
+            duration_sec=float(data["duration_sec"]),
+            sample_rate=int(data["sample_rate"]),
+            channels=int(data["channels"]),
+            peak_dbfs=float("-inf") if raw_peak is None else float(raw_peak),
+            rms_dbfs=float("-inf") if raw_rms is None else float(raw_rms),
+            active_ratio=float(data["active_ratio"]),
+            file_size_bytes=None if raw_size is None else int(raw_size),
+        )
 
 
 class _StatsAccumulator:
@@ -193,6 +220,149 @@ class SeparationResult:
     instrumental_stats: AudioStats | None = None
     vocals_backing_stats: AudioStats | None = None
     vocals_wet_stats: AudioStats | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "vocals_path": str(self.vocals_path),
+            "instrumental_path": str(self.instrumental_path),
+            "model_id": self.model_id,
+            "sample_rate": int(self.sample_rate),
+            "num_samples": int(self.num_samples),
+            "lead_model_id": self.lead_model_id,
+            "dereverb_model_id": self.dereverb_model_id,
+            "vocals_backing_path": str(self.vocals_backing_path) if self.vocals_backing_path is not None else None,
+            "vocals_wet_path": str(self.vocals_wet_path) if self.vocals_wet_path is not None else None,
+            "lead_fallback_reason": self.lead_fallback_reason,
+            "elapsed_sec": self.elapsed_sec,
+            "chunks_processed": self.chunks_processed,
+            "lead_chunks": self.lead_chunks,
+            "dereverb_chunks": self.dereverb_chunks,
+            "input_stats": self.input_stats.to_dict() if self.input_stats is not None else None,
+            "vocals_stats": self.vocals_stats.to_dict() if self.vocals_stats is not None else None,
+            "instrumental_stats": (
+                self.instrumental_stats.to_dict() if self.instrumental_stats is not None else None
+            ),
+            "vocals_backing_stats": (
+                self.vocals_backing_stats.to_dict() if self.vocals_backing_stats is not None else None
+            ),
+            "vocals_wet_stats": self.vocals_wet_stats.to_dict() if self.vocals_wet_stats is not None else None,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SeparationResult:
+        def _opt_path(key: str) -> Path | None:
+            val = data.get(key)
+            return None if val is None else Path(val)
+
+        def _opt_stats(key: str) -> AudioStats | None:
+            val = data.get(key)
+            return None if val is None else AudioStats.from_dict(val)
+
+        return cls(
+            vocals_path=Path(data["vocals_path"]),
+            instrumental_path=Path(data["instrumental_path"]),
+            model_id=str(data["model_id"]),
+            sample_rate=int(data["sample_rate"]),
+            num_samples=int(data["num_samples"]),
+            lead_model_id=data.get("lead_model_id"),
+            dereverb_model_id=data.get("dereverb_model_id"),
+            vocals_backing_path=_opt_path("vocals_backing_path"),
+            vocals_wet_path=_opt_path("vocals_wet_path"),
+            lead_fallback_reason=data.get("lead_fallback_reason"),
+            elapsed_sec=data.get("elapsed_sec"),
+            chunks_processed=data.get("chunks_processed"),
+            lead_chunks=data.get("lead_chunks"),
+            dereverb_chunks=data.get("dereverb_chunks"),
+            input_stats=_opt_stats("input_stats"),
+            vocals_stats=_opt_stats("vocals_stats"),
+            instrumental_stats=_opt_stats("instrumental_stats"),
+            vocals_backing_stats=_opt_stats("vocals_backing_stats"),
+            vocals_wet_stats=_opt_stats("vocals_wet_stats"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class DereverbResult:
+    """Output paths and metadata produced by standalone vocal de-reverb."""
+
+    vocals_path: Path
+    vocals_wet_path: Path
+    model_id: str
+    chunks: int | None = None
+    vocals_stats: AudioStats | None = None
+    vocals_wet_stats: AudioStats | None = None
+    elapsed_sec: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "vocals_path": str(self.vocals_path),
+            "vocals_wet_path": str(self.vocals_wet_path),
+            "model_id": self.model_id,
+            "chunks": self.chunks,
+            "vocals_stats": self.vocals_stats.to_dict() if self.vocals_stats is not None else None,
+            "vocals_wet_stats": self.vocals_wet_stats.to_dict() if self.vocals_wet_stats is not None else None,
+            "elapsed_sec": self.elapsed_sec,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> DereverbResult:
+        vs = data.get("vocals_stats")
+        vws = data.get("vocals_wet_stats")
+        return cls(
+            vocals_path=Path(data["vocals_path"]),
+            vocals_wet_path=Path(data["vocals_wet_path"]),
+            model_id=str(data["model_id"]),
+            chunks=data.get("chunks"),
+            vocals_stats=AudioStats.from_dict(vs) if vs is not None else None,
+            vocals_wet_stats=AudioStats.from_dict(vws) if vws is not None else None,
+            elapsed_sec=data.get("elapsed_sec"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class LeadIsolationResult:
+    """Output paths and metadata produced by standalone centered-lead isolation."""
+
+    vocals_path: Path
+    vocals_backing_path: Path | None
+    model_id: str
+    chunks: int | None = None
+    vocals_stats: AudioStats | None = None
+    vocals_backing_stats: AudioStats | None = None
+    fallback_reason: str | None = None
+    elapsed_sec: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "vocals_path": str(self.vocals_path),
+            "vocals_backing_path": (
+                str(self.vocals_backing_path) if self.vocals_backing_path is not None else None
+            ),
+            "model_id": self.model_id,
+            "chunks": self.chunks,
+            "vocals_stats": self.vocals_stats.to_dict() if self.vocals_stats is not None else None,
+            "vocals_backing_stats": (
+                self.vocals_backing_stats.to_dict() if self.vocals_backing_stats is not None else None
+            ),
+            "fallback_reason": self.fallback_reason,
+            "elapsed_sec": self.elapsed_sec,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> LeadIsolationResult:
+        vs = data.get("vocals_stats")
+        vbs = data.get("vocals_backing_stats")
+        vbp = data.get("vocals_backing_path")
+        return cls(
+            vocals_path=Path(data["vocals_path"]),
+            vocals_backing_path=Path(vbp) if vbp is not None else None,
+            model_id=str(data["model_id"]),
+            chunks=data.get("chunks"),
+            vocals_stats=AudioStats.from_dict(vs) if vs is not None else None,
+            vocals_backing_stats=AudioStats.from_dict(vbs) if vbs is not None else None,
+            fallback_reason=data.get("fallback_reason"),
+            elapsed_sec=data.get("elapsed_sec"),
+        )
 
 
 def mdx_stft(
@@ -946,95 +1116,48 @@ def separate_audio(
         if dereverb_spec is not None and dereverb_path is not None and resolved_dereverb_id is not None:
             assert dereverb_spec.mdx is not None
             vocals_wet_path = work_path / "vocals_wet.wav"
-            shutil.copyfile(vocals_cur_wav, vocals_wet_path)
-            vocals_wet_stats = compute_wav_audio_stats(
-                vocals_wet_path, file_size_bytes=vocals_wet_path.stat().st_size
-            )
-            vocals_cur_wav.unlink(missing_ok=True)
-
-            derev_pred_wav = tmp_dir / "derev_pred.wav"
-            dereverb_chunks = _run_mdx_pass_wav(
+            vocals_wet_stats, dereverb_chunks = _run_dereverb_step(
+                vocals_cur_wav,
+                vocals_cur_wav,
                 vocals_wet_path,
-                derev_pred_wav,
-                orig_sr,
-                orig_n,
-                resolved_dereverb_id,
-                dereverb_path,
-                dereverb_spec.mdx,
+                orig_sr=orig_sr,
+                orig_n=orig_n,
+                model_id=resolved_dereverb_id,
+                model_path=dereverb_path,
+                params=dereverb_spec.mdx,
                 tmp_dir=tmp_dir,
-                stage_name="dereverb",
                 overlap=overlap,
                 num_threads=num_threads,
+                remove_src=True,
                 on_stage=on_stage,
                 on_progress=on_progress,
             )
-            if dereverb_spec.mdx.primary_stem == "reverb":
-                _subtract_wavs_streaming(vocals_wet_path, derev_pred_wav, vocals_cur_wav)
-                derev_pred_wav.unlink(missing_ok=True)
-            else:
-                os.replace(derev_pred_wav, vocals_cur_wav)
             gc.collect()
 
         if lead_spec is not None and lead_path is not None and lead_model_id is not None:
             assert lead_spec.mdx is not None
-            pre_lead_stats = compute_wav_audio_stats(vocals_cur_wav)
-            lead_pred_wav = tmp_dir / "lead_pred.wav"
-            lead_chunks = _run_mdx_pass_wav(
+            (
+                lead_chunks,
+                lead_fallback_reason,
+                vocals_backing_path,
+                vocals_backing_stats,
+                _,
+            ) = _run_lead_step(
                 vocals_cur_wav,
-                lead_pred_wav,
-                orig_sr,
-                orig_n,
-                lead_model_id,
-                lead_path,
-                lead_spec.mdx,
+                vocals_cur_wav,
+                work_path / "vocals_backing.wav",
+                orig_sr=orig_sr,
+                orig_n=orig_n,
+                model_id=lead_model_id,
+                model_path=lead_path,
+                params=lead_spec.mdx,
                 tmp_dir=tmp_dir,
-                stage_name="lead",
+                lead_fallback=lead_fallback,
                 overlap=overlap,
                 num_threads=num_threads,
                 on_stage=on_stage,
                 on_progress=on_progress,
             )
-            lead_cand_wav = tmp_dir / "lead_cand.wav"
-            if lead_spec.mdx.primary_stem in ("vocals", "lead_vocals"):
-                os.replace(lead_pred_wav, lead_cand_wav)
-                post_lead_stats = compute_wav_audio_stats(lead_cand_wav)
-                backing_is_lead_pred = False
-            else:
-                post_lead_stats = _subtract_wavs_streaming(
-                    vocals_cur_wav, lead_pred_wav, lead_cand_wav
-                )
-                backing_is_lead_pred = True
-
-            lead_collapsed = (
-                lead_fallback
-                and pre_lead_stats.active_ratio >= LEAD_MIN_PRE_ACTIVE_RATIO
-                and (
-                    post_lead_stats.active_ratio < LEAD_MIN_ACTIVE_RETENTION * pre_lead_stats.active_ratio
-                    or post_lead_stats.rms_dbfs < pre_lead_stats.rms_dbfs - LEAD_MAX_RMS_DROP_DB
-                )
-            )
-            if lead_collapsed:
-                lead_fallback_reason = (
-                    f"active vocals dropped {pre_lead_stats.active_ratio * 100.0:.0f}% -> "
-                    f"{post_lead_stats.active_ratio * 100.0:.0f}% "
-                    f"({post_lead_stats.rms_dbfs - pre_lead_stats.rms_dbfs:+.1f} dB); "
-                    "kept full vocals (likely stereo-doubled lead)"
-                )
-                _emit_stage("lead_fallback", f"Lead isolation skipped: {lead_fallback_reason}")
-                lead_cand_wav.unlink(missing_ok=True)
-                lead_pred_wav.unlink(missing_ok=True)
-            else:
-                vocals_backing_path = work_path / "vocals_backing.wav"
-                if backing_is_lead_pred:
-                    os.replace(lead_pred_wav, vocals_backing_path)
-                    vocals_backing_stats = compute_wav_audio_stats(
-                        vocals_backing_path, file_size_bytes=vocals_backing_path.stat().st_size
-                    )
-                else:
-                    vocals_backing_stats = _subtract_wavs_streaming(
-                        vocals_cur_wav, lead_cand_wav, vocals_backing_path
-                    )
-                os.replace(lead_cand_wav, vocals_cur_wav)
             gc.collect()
 
         _emit_stage("write", "Writing 32-bit float WAV stems")
@@ -1063,4 +1186,281 @@ def separate_audio(
         instrumental_stats=instrumental_stats,
         vocals_backing_stats=vocals_backing_stats,
         vocals_wet_stats=vocals_wet_stats,
+    )
+
+
+def _run_dereverb_step(
+    src_wav: Path,
+    dst_wav: Path,
+    wet_backup_wav: Path,
+    *,
+    orig_sr: int,
+    orig_n: int,
+    model_id: str,
+    model_path: Path,
+    params: MdxNetParams,
+    tmp_dir: Path,
+    overlap: float,
+    num_threads: int,
+    remove_src: bool,
+    on_stage: Callable[[str, str], None] | None,
+    on_progress: Callable[[str, int, int], None] | None,
+) -> tuple[AudioStats, int | None]:
+    shutil.copyfile(src_wav, wet_backup_wav)
+    wet_stats = compute_wav_audio_stats(
+        wet_backup_wav, file_size_bytes=wet_backup_wav.stat().st_size
+    )
+    if remove_src and src_wav != wet_backup_wav:
+        src_wav.unlink(missing_ok=True)
+
+    derev_pred_wav = tmp_dir / "derev_pred.wav"
+    dereverb_chunks = _run_mdx_pass_wav(
+        wet_backup_wav,
+        derev_pred_wav,
+        orig_sr,
+        orig_n,
+        model_id,
+        model_path,
+        params,
+        tmp_dir=tmp_dir,
+        stage_name="dereverb",
+        overlap=overlap,
+        num_threads=num_threads,
+        on_stage=on_stage,
+        on_progress=on_progress,
+    )
+    if params.primary_stem == "reverb":
+        _subtract_wavs_streaming(wet_backup_wav, derev_pred_wav, dst_wav)
+        derev_pred_wav.unlink(missing_ok=True)
+    else:
+        os.replace(derev_pred_wav, dst_wav)
+    return wet_stats, dereverb_chunks
+
+
+def _run_lead_step(
+    src_wav: Path,
+    dst_wav: Path,
+    backing_out_wav: Path,
+    *,
+    orig_sr: int,
+    orig_n: int,
+    model_id: str,
+    model_path: Path,
+    params: MdxNetParams,
+    tmp_dir: Path,
+    lead_fallback: bool,
+    overlap: float,
+    num_threads: int,
+    on_stage: Callable[[str, str], None] | None,
+    on_progress: Callable[[str, int, int], None] | None,
+) -> tuple[int | None, str | None, Path | None, AudioStats | None, bool]:
+    pre_lead_stats = compute_wav_audio_stats(src_wav)
+    lead_pred_wav = tmp_dir / "lead_pred.wav"
+    lead_chunks = _run_mdx_pass_wav(
+        src_wav,
+        lead_pred_wav,
+        orig_sr,
+        orig_n,
+        model_id,
+        model_path,
+        params,
+        tmp_dir=tmp_dir,
+        stage_name="lead",
+        overlap=overlap,
+        num_threads=num_threads,
+        on_stage=on_stage,
+        on_progress=on_progress,
+    )
+    lead_cand_wav = tmp_dir / "lead_cand.wav"
+    if params.primary_stem in ("vocals", "lead_vocals"):
+        os.replace(lead_pred_wav, lead_cand_wav)
+        post_lead_stats = compute_wav_audio_stats(lead_cand_wav)
+        backing_is_lead_pred = False
+    else:
+        post_lead_stats = _subtract_wavs_streaming(src_wav, lead_pred_wav, lead_cand_wav)
+        backing_is_lead_pred = True
+
+    lead_collapsed = (
+        lead_fallback
+        and pre_lead_stats.active_ratio >= LEAD_MIN_PRE_ACTIVE_RATIO
+        and (
+            post_lead_stats.active_ratio < LEAD_MIN_ACTIVE_RETENTION * pre_lead_stats.active_ratio
+            or post_lead_stats.rms_dbfs < pre_lead_stats.rms_dbfs - LEAD_MAX_RMS_DROP_DB
+        )
+    )
+    if lead_collapsed:
+        fallback_reason = (
+            f"active vocals dropped {pre_lead_stats.active_ratio * 100.0:.0f}% -> "
+            f"{post_lead_stats.active_ratio * 100.0:.0f}% "
+            f"({post_lead_stats.rms_dbfs - pre_lead_stats.rms_dbfs:+.1f} dB); "
+            "kept full vocals (likely stereo-doubled lead)"
+        )
+        if on_stage is not None:
+            on_stage("lead_fallback", f"Lead isolation skipped: {fallback_reason}")
+        lead_cand_wav.unlink(missing_ok=True)
+        lead_pred_wav.unlink(missing_ok=True)
+        return lead_chunks, fallback_reason, None, None, False
+
+    if backing_is_lead_pred:
+        os.replace(lead_pred_wav, backing_out_wav)
+        backing_stats = compute_wav_audio_stats(
+            backing_out_wav, file_size_bytes=backing_out_wav.stat().st_size
+        )
+    else:
+        backing_stats = _subtract_wavs_streaming(src_wav, lead_cand_wav, backing_out_wav)
+    os.replace(lead_cand_wav, dst_wav)
+    return lead_chunks, None, backing_out_wav, backing_stats, True
+
+
+def dereverb_vocals(
+    vocals_wav: str | Path,
+    work_dir: str | Path,
+    *,
+    model_id: str = DEFAULT_DEREVERB_MODEL,
+    models_dir: str | Path | None = None,
+    overlap: float = 0.25,
+    num_threads: int = 2,
+    max_duration_sec: float = MAX_DURATION_SEC,
+    on_stage: Callable[[str, str], None] | None = None,
+    on_progress: Callable[[str, int, int], None] | None = None,
+) -> DereverbResult:
+    """Apply MDX de-reverb to a vocal stem, saving vocals_wet.wav and updating vocals.wav."""
+    t0 = time.monotonic()
+    if isinstance(max_duration_sec, bool) or not math.isfinite(max_duration_sec) or max_duration_sec <= 0.0:
+        raise ValueError(f"max_duration_sec must be positive and finite, got {max_duration_sec!r}")
+
+    meta = inspect_wav_file(vocals_wav, max_duration_sec=max_duration_sec, error_cls=SeparationError)
+    resolved = meta.path
+
+    spec = get_model_spec(model_id)
+    if spec.stage != "dereverb" or spec.mdx is None:
+        raise SeparationError(f"model {model_id!r} has stage {spec.stage!r}, expected 'dereverb'")
+    model_path = verify_model(model_id, models_dir=models_dir)
+
+    work_path = Path(work_dir)
+    work_path.mkdir(parents=True, exist_ok=True)
+    vocals_out_path = work_path / "vocals.wav"
+    vocals_wet_path = work_path / "vocals_wet.wav"
+
+    with tempfile.TemporaryDirectory(dir=work_path, prefix=".derev_tmp_") as tmp_name:
+        tmp_dir = Path(tmp_name)
+        norm_in_wav = tmp_dir / "input_stereo.wav"
+        _, orig_sr, orig_n, created_norm = _scan_wav_to_stereo_and_stats(
+            resolved, norm_in_wav, file_size_bytes=None
+        )
+        src_stereo_wav = norm_in_wav if created_norm else resolved
+
+        dry_tmp_wav = tmp_dir / "vocals_dry.wav"
+        vocals_wet_stats, dereverb_chunks = _run_dereverb_step(
+            src_stereo_wav,
+            dry_tmp_wav,
+            vocals_wet_path,
+            orig_sr=orig_sr,
+            orig_n=orig_n,
+            model_id=model_id,
+            model_path=model_path,
+            params=spec.mdx,
+            tmp_dir=tmp_dir,
+            overlap=overlap,
+            num_threads=num_threads,
+            remove_src=created_norm,
+            on_stage=on_stage,
+            on_progress=on_progress,
+        )
+        os.replace(dry_tmp_wav, vocals_out_path)
+        vocals_stats = compute_wav_audio_stats(
+            vocals_out_path, file_size_bytes=vocals_out_path.stat().st_size
+        )
+
+    return DereverbResult(
+        vocals_path=vocals_out_path,
+        vocals_wet_path=vocals_wet_path,
+        model_id=model_id,
+        chunks=dereverb_chunks,
+        vocals_stats=vocals_stats,
+        vocals_wet_stats=vocals_wet_stats,
+        elapsed_sec=time.monotonic() - t0,
+    )
+
+
+def isolate_lead_vocals(
+    vocals_wav: str | Path,
+    work_dir: str | Path,
+    *,
+    model_id: str = DEFAULT_LEAD_MODEL,
+    lead_fallback: bool = True,
+    models_dir: str | Path | None = None,
+    overlap: float = 0.25,
+    num_threads: int = 2,
+    max_duration_sec: float = MAX_DURATION_SEC,
+    on_stage: Callable[[str, str], None] | None = None,
+    on_progress: Callable[[str, int, int], None] | None = None,
+) -> LeadIsolationResult:
+    """Isolate centered lead vocals, writing vocals_backing.wav and updating vocals.wav."""
+    t0 = time.monotonic()
+    if isinstance(max_duration_sec, bool) or not math.isfinite(max_duration_sec) or max_duration_sec <= 0.0:
+        raise ValueError(f"max_duration_sec must be positive and finite, got {max_duration_sec!r}")
+
+    meta = inspect_wav_file(vocals_wav, max_duration_sec=max_duration_sec, error_cls=SeparationError)
+    resolved = meta.path
+
+    spec = get_model_spec(model_id)
+    if spec.stage != "lead" or spec.mdx is None:
+        raise SeparationError(f"model {model_id!r} has stage {spec.stage!r}, expected 'lead'")
+    model_path = verify_model(model_id, models_dir=models_dir)
+
+    work_path = Path(work_dir)
+    work_path.mkdir(parents=True, exist_ok=True)
+    vocals_out_path = work_path / "vocals.wav"
+    backing_target_path = work_path / "vocals_backing.wav"
+
+    with tempfile.TemporaryDirectory(dir=work_path, prefix=".lead_tmp_") as tmp_name:
+        tmp_dir = Path(tmp_name)
+        norm_in_wav = tmp_dir / "input_stereo.wav"
+        _, orig_sr, orig_n, created_norm = _scan_wav_to_stereo_and_stats(
+            resolved, norm_in_wav, file_size_bytes=None
+        )
+        src_stereo_wav = norm_in_wav if created_norm else resolved
+
+        lead_tmp_wav = tmp_dir / "vocals_lead.wav"
+        (
+            lead_chunks,
+            fallback_reason,
+            vocals_backing_path,
+            vocals_backing_stats,
+            replaced,
+        ) = _run_lead_step(
+            src_stereo_wav,
+            lead_tmp_wav,
+            backing_target_path,
+            orig_sr=orig_sr,
+            orig_n=orig_n,
+            model_id=model_id,
+            model_path=model_path,
+            params=spec.mdx,
+            tmp_dir=tmp_dir,
+            lead_fallback=lead_fallback,
+            overlap=overlap,
+            num_threads=num_threads,
+            on_stage=on_stage,
+            on_progress=on_progress,
+        )
+        if replaced:
+            os.replace(lead_tmp_wav, vocals_out_path)
+        elif resolved.resolve() != vocals_out_path.resolve():
+            shutil.copyfile(src_stereo_wav, vocals_out_path)
+
+        vocals_stats = compute_wav_audio_stats(
+            vocals_out_path, file_size_bytes=vocals_out_path.stat().st_size
+        )
+
+    return LeadIsolationResult(
+        vocals_path=vocals_out_path,
+        vocals_backing_path=vocals_backing_path,
+        model_id=model_id,
+        chunks=lead_chunks,
+        vocals_stats=vocals_stats,
+        vocals_backing_stats=vocals_backing_stats,
+        fallback_reason=fallback_reason,
+        elapsed_sec=time.monotonic() - t0,
     )

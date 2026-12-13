@@ -11,10 +11,15 @@ import pytest
 import soundfile as sf
 
 import chimera_cover.cli as cli_pkg
-import chimera_cover.cli.cover as cli_cover
 import chimera_cover.cli.render as cli_render
-from chimera_cover.align import AlignedWord, AlignmentDiagnostics, LyricsAlignment
-from chimera_cover.analyze import FrameTracks, VocalAnalysis
+import chimera_cover.pipeline as pipeline_mod
+from chimera_cover.align import (
+    AlignedWord,
+    AlignmentDiagnostics,
+    LyricsAlignment,
+    save_alignment,
+)
+from chimera_cover.analyze import FrameTracks, VocalAnalysis, save_vocal_analysis
 from chimera_cover.cli import build_parser, find_renderer, main as cli_main
 from chimera_cover.ingest import IngestResult, MediaInfo
 from chimera_cover.ir import BodyMix, Phrase, Segment, SongIR, SungNote, Syllable, VoiceConfig
@@ -33,7 +38,7 @@ from chimera_cover.mix import (
 )
 from chimera_cover.plan import PlanResult
 from chimera_cover.separate import AudioStats, SeparationResult
-from chimera_cover.transcribe import Transcript, TranscriptSegment, TranscribeResult
+from chimera_cover.transcribe import Transcript, TranscriptSegment, TranscribeResult, save_transcript
 
 
 def _sine(freq_hz: float, duration_sec: float, sr: int = 48000, amp: float = 0.25) -> np.ndarray:
@@ -358,7 +363,11 @@ def test_cli_cover_missing_model_fails_fast(tmp_path: Path, monkeypatch: pytest.
     media.write_bytes(b"mp4")
     work = tmp_path / "work"
 
-    monkeypatch.setattr(cli_cover, "model_local_status", lambda mid, models_dir=None: ("missing", tmp_path / mid))
+    monkeypatch.setattr(
+        pipeline_mod,
+        "model_local_status",
+        lambda mid, models_dir=None, verify_hashes=True: ("missing", tmp_path / mid),
+    )
     rc = cli_main(["cover", str(media), "-w", str(work)])
     assert rc == 1
     assert "models download" in capsys.readouterr().err
@@ -371,19 +380,31 @@ def test_cli_cover_orchestration_lyrics_and_auto_asr(tmp_path: Path, monkeypatch
     lyrics_file = tmp_path / "lyrics.txt"
     lyrics_file.write_text("hello", encoding="utf-8")
 
-    monkeypatch.setattr(cli_cover, "model_local_status", lambda mid, models_dir=None: ("installed", tmp_path / mid))
     monkeypatch.setattr(
-        cli_cover,
+        pipeline_mod,
+        "model_local_status",
+        lambda mid, models_dir=None, verify_hashes=True: (
+            ("missing", tmp_path / mid) if mid == "foxjoy-reverb-hq" else ("installed", tmp_path / mid)
+        ),
+    )
+    monkeypatch.setattr(pipeline_mod.shutil, "which", lambda name: f"/usr/bin/{name}")
+    fake_bin = tmp_path / "chimera-render"
+    fake_bin.write_bytes(b"bin")
+    monkeypatch.setattr(pipeline_mod, "find_renderer", lambda: fake_bin)
+    monkeypatch.setattr(
+        pipeline_mod,
         "probe_media",
         lambda p: MediaInfo(str(p), 0.5, True, True, audio_sample_rate=sr, audio_channels=2, video_codec="h264"),
     )
 
     def _fake_ingest(src: Path, work_dir: Path, **_: object) -> IngestResult:
         wav = work_dir / "audio_48k.wav"
+        info_json = work_dir / "media_info.json"
         sf.write(str(wav), np.stack([_sine(220.0, 0.5, sr=sr), _sine(220.0, 0.5, sr=sr)], axis=1), sr)
-        return IngestResult(MediaInfo(str(src), 0.5, True, True), wav, work_dir / "media_info.json")
+        info_json.write_text("{}", encoding="utf-8")
+        return IngestResult(MediaInfo(str(src), 0.5, True, True), wav, info_json)
 
-    def _fake_sep(ui: object, *, input_wav: Path, work_dir: Path, **_: object) -> SeparationResult:
+    def _fake_sep(audio_wav: Path, work_dir: Path, **_: object) -> SeparationResult:
         voc = work_dir / "vocals.wav"
         inst = work_dir / "instrumental.wav"
         stereo = np.stack([_sine(220.0, 0.5, sr=sr, amp=0.1), _sine(220.0, 0.5, sr=sr, amp=0.1)], axis=1)
@@ -392,17 +413,22 @@ def test_cli_cover_orchestration_lyrics_and_auto_asr(tmp_path: Path, monkeypatch
         stats = AudioStats(0.5, sr, 2, -20.0, -23.0, 1.0)
         return SeparationResult(voc, inst, "uvr-mdx-voc-ft", sr, sr // 2, vocals_stats=stats, instrumental_stats=stats)
 
-    monkeypatch.setattr(cli_cover, "ingest_media", _fake_ingest)
-    monkeypatch.setattr(cli_cover, "run_separate_step", _fake_sep)
-    monkeypatch.setattr(cli_cover, "run_analyze_step", lambda *a, **kw: (_fake_analysis(sr), None))
+    def _fake_analyze(vocals_wav: Path, work_dir: Path, **_: object) -> tuple[VocalAnalysis, Path]:
+        analysis = _fake_analysis(sr)
+        out_json = save_vocal_analysis(analysis, Path(work_dir) / "vocal_analysis.json")
+        return analysis, out_json
+
+    monkeypatch.setattr(pipeline_mod, "ingest_media", _fake_ingest)
+    monkeypatch.setattr(pipeline_mod, "separate_audio", _fake_sep)
+    monkeypatch.setattr(pipeline_mod, "analyze_vocals", _fake_analyze)
 
     asr_calls: list[str] = []
     align_windows_seen: list[object] = []
 
-    def _fake_transcribe(*args: object, **kwargs: object) -> TranscribeResult:
+    def _fake_transcribe(vocals_wav: Path, work_dir: Path, **kwargs: object) -> TranscribeResult:
         asr_calls.append(str(kwargs.get("language")))
         tr = Transcript(
-            source_path="vocals.wav",
+            source_path=str(vocals_wav),
             language="auto",
             model_id="whisper-large-v3-turbo",
             duration_sec=0.5,
@@ -410,16 +436,21 @@ def test_cli_cover_orchestration_lyrics_and_auto_asr(tmp_path: Path, monkeypatch
             text="hello",
             detected_language="en",
         )
-        return TranscribeResult(transcript=tr, transcript_path=None, lyrics_path=None)
+        tr_path = save_transcript(tr, Path(work_dir) / "transcript.json")
+        lyr_path = Path(work_dir) / "lyrics.txt"
+        lyr_path.write_text(tr.to_lyrics_text(), encoding="utf-8")
+        return TranscribeResult(transcript=tr, transcript_path=tr_path, lyrics_path=lyr_path)
 
-    def _fake_align(*args: object, **kwargs: object) -> tuple[LyricsAlignment, None]:
+    def _fake_align(vocals_wav: Path, lyrics_text: str, work_dir: Path, **kwargs: object) -> tuple[LyricsAlignment, Path]:
         align_windows_seen.append(kwargs.get("windows"))
-        return _fake_alignment(str(kwargs.get("language", "en"))), None
+        alignment = _fake_alignment(str(kwargs.get("language", "en")))
+        out_json = save_alignment(alignment, Path(work_dir) / "alignment.json")
+        return alignment, out_json
 
-    monkeypatch.setattr(cli_cover, "run_transcribe_step", _fake_transcribe)
-    monkeypatch.setattr(cli_cover, "run_align_step", _fake_align)
+    monkeypatch.setattr(pipeline_mod, "transcribe_vocals", _fake_transcribe)
+    monkeypatch.setattr(pipeline_mod, "align_lyrics", _fake_align)
     monkeypatch.setattr(
-        cli_cover,
+        pipeline_mod,
         "build_song_ir",
         lambda analysis, alignment, **kw: PlanResult(
             song_ir=_fake_song_ir(alignment.language),
@@ -437,16 +468,18 @@ def test_cli_cover_orchestration_lyrics_and_auto_asr(tmp_path: Path, monkeypatch
         return Path(out_wav)
 
     remux_calls: list[Path] = []
-    monkeypatch.setattr(cli_cover, "render_song_ir", _fake_render)
-    monkeypatch.setattr(
-        cli_cover,
-        "run_remux_step",
-        lambda ui, *, video_out, **kw: remux_calls.append(video_out) or video_out,
-    )
+
+    def _fake_remux(source_video: Path, audio_wav: Path, video_out: Path, **_: object) -> Path:
+        Path(video_out).write_bytes(b"mp4")
+        remux_calls.append(Path(video_out))
+        return Path(video_out)
+
+    monkeypatch.setattr(pipeline_mod, "render_song_ir", _fake_render)
+    monkeypatch.setattr(pipeline_mod, "remux_audio_into_video", _fake_remux)
 
     # Case 1: --lyrics skips ASR and remuxes video.
     work1 = tmp_path / "work1"
-    rc1 = cli_main(["-q", "cover", str(media), "-w", str(work1), "--lyrics", str(lyrics_file)])
+    rc1 = cli_main(["-q", "cover", str(media), "-w", str(work1), "--lyrics", str(lyrics_file), "--in-process"])
     assert rc1 == 0
     assert asr_calls == []
     assert align_windows_seen == [None]
@@ -455,7 +488,7 @@ def test_cli_cover_orchestration_lyrics_and_auto_asr(tmp_path: Path, monkeypatch
 
     # Case 2: auto ASR + --no-video passes segment anchor windows and skips remux.
     work2 = tmp_path / "work2"
-    rc2 = cli_main(["-q", "cover", str(media), "-w", str(work2), "--lang", "auto", "--no-video"])
+    rc2 = cli_main(["-q", "cover", str(media), "-w", str(work2), "--lang", "auto", "--no-video", "--in-process"])
     assert rc2 == 0
     assert asr_calls == ["auto"]
     assert len(align_windows_seen[-1]) == 1  # type: ignore[arg-type]

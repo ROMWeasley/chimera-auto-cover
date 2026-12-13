@@ -189,6 +189,21 @@ def handle_render_song(args: argparse.Namespace, ui: TerminalUI) -> int:
     return 0
 
 
+def print_mix_summary(ui: TerminalUI, res: MixResult) -> None:
+    if ui.quiet:
+        return
+    lufs_str = f"{res.master_lufs:.1f} LUFS" if res.master_lufs is not None else "silent"
+    ref_str = f"{res.reference_lufs:.1f} LUFS" if res.reference_lufs is not None else "auto"
+    rows: list[tuple[str, object]] = [
+        ("Output WAV", f"{res.output_path} ({format_stats_summary(res.stats)})"),
+        ("Loudness", f"{lufs_str} (master {res.master_gain_applied_db:+.1f} dB, peak {format_db(res.peak_dbfs)})"),
+        ("Vocal match", f"ref {ref_str}, applied {res.vocal_gain_applied_db:+.1f} dB"),
+        ("Elapsed", format_duration(res.elapsed_sec)),
+    ]
+    ui.section("Mix Output")
+    ui.kv_block(rows)
+
+
 def run_mix_step(
     ui: TerminalUI,
     *,
@@ -221,17 +236,26 @@ def run_mix_step(
             print(f"cover -> {sanitize_text(res.output_path)}")
         return res
 
-    lufs_str = f"{res.master_lufs:.1f} LUFS" if res.master_lufs is not None else "silent"
-    ref_str = f"{res.reference_lufs:.1f} LUFS" if res.reference_lufs is not None else "auto"
-    rows: list[tuple[str, object]] = [
-        ("Output WAV", f"{res.output_path} ({format_stats_summary(res.stats)})"),
-        ("Loudness", f"{lufs_str} (master {res.master_gain_applied_db:+.1f} dB, peak {format_db(res.peak_dbfs)})"),
-        ("Vocal match", f"ref {ref_str}, applied {res.vocal_gain_applied_db:+.1f} dB"),
-        ("Elapsed", format_duration(res.elapsed_sec)),
-    ]
-    ui.section("Mix Output")
-    ui.kv_block(rows)
+    print_mix_summary(ui, res)
     return res
+
+
+def print_remux_summary(
+    ui: TerminalUI,
+    out: Path,
+    audio_bitrate: str,
+    elapsed_sec: float,
+) -> None:
+    if ui.quiet:
+        return
+    size_bytes = out.stat().st_size if out.is_file() else 0
+    ui.section("Video Remux")
+    ui.kv_block(
+        [
+            ("Output MP4", f"{out} ({format_bytes(size_bytes)}, aac {audio_bitrate})"),
+            ("Elapsed", format_duration(elapsed_sec)),
+        ]
+    )
 
 
 def run_remux_step(
@@ -272,14 +296,7 @@ def run_remux_step(
             print(f"video -> {sanitize_text(out)}")
         return out
 
-    size_bytes = out.stat().st_size if out.is_file() else 0
-    ui.section("Video Remux")
-    ui.kv_block(
-        [
-            ("Output MP4", f"{out} ({format_bytes(size_bytes)}, aac {audio_bitrate})"),
-            ("Elapsed", format_duration(time.monotonic() - t0)),
-        ]
-    )
+    print_remux_summary(ui, out, audio_bitrate, time.monotonic() - t0)
     return out
 
 

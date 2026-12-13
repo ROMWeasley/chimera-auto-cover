@@ -29,6 +29,7 @@ from chimera_cover.ingest import IngestError
 from chimera_cover.mix import MixError
 from chimera_cover.models import ModelError
 from chimera_cover.phonetics import PhoneticsError
+from chimera_cover.pipeline import PipelineError
 from chimera_cover.plan import PlanError
 from chimera_cover.render import RenderError, find_renderer
 from chimera_cover.separate import SeparationError
@@ -90,6 +91,7 @@ def main(argv: list[str] | None = None) -> int:
         TranscribeError,
         PhoneticsError,
         PlanError,
+        PipelineError,
         RenderError,
         MixError,
         ValueError,

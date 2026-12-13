@@ -191,51 +191,9 @@ def register_stage_subparsers(
     )
 
 
-def run_separate_step(
-    ui: TerminalUI,
-    *,
-    input_wav: Path,
-    work_dir: Path,
-    model_id: str,
-    lead_only: bool,
-    dereverb_req: str | None,
-    models_dir: Path | None,
-    overlap: float,
-    threads: int,
-    emit_quiet: bool = True,
-) -> SeparationResult:
-    lead_model_id = DEFAULT_LEAD_MODEL if lead_only else None
-    effective_dereverb = resolve_dereverb_model(dereverb_req, models_dir=models_dir)
-
-    stage_bars: dict[str, StageBarSpec] = {
-        "separate": StageBarSpec(f"Separating ({model_id})"),
-        "lead": StageBarSpec(f"Isolating lead ({lead_model_id})"),
-        "dereverb": StageBarSpec(f"De-reverbing ({effective_dereverb})"),
-    }
-    with StageProgressController(ui, stage_bars) as progress:
-        res = separate_audio(
-            input_wav,
-            work_dir,
-            model_id=model_id,
-            lead_model_id=lead_model_id,
-            dereverb_model_id=effective_dereverb,
-            models_dir=models_dir,
-            overlap=overlap,
-            num_threads=threads,
-            on_stage=progress.on_stage,
-            on_progress=progress.on_progress,
-        )
-
+def print_separation_summary(ui: TerminalUI, res: SeparationResult) -> None:
     if ui.quiet:
-        if emit_quiet:
-            print(f"vocals -> {sanitize_text(res.vocals_path)}")
-            print(f"instrumental -> {sanitize_text(res.instrumental_path)}")
-            if res.vocals_backing_path is not None:
-                print(f"vocals_backing -> {sanitize_text(res.vocals_backing_path)}")
-            if res.vocals_wet_path is not None:
-                print(f"vocals_wet -> {sanitize_text(res.vocals_wet_path)}")
-        return res
-
+        return
     duration_sec = res.num_samples / res.sample_rate
     model_chain = [res.model_id]
     if res.dereverb_model_id:
@@ -291,6 +249,54 @@ def run_separate_step(
 
     ui.section("Stem Separation")
     ui.kv_block(rows)
+
+
+def run_separate_step(
+    ui: TerminalUI,
+    *,
+    input_wav: Path,
+    work_dir: Path,
+    model_id: str,
+    lead_only: bool,
+    dereverb_req: str | None,
+    models_dir: Path | None,
+    overlap: float,
+    threads: int,
+    emit_quiet: bool = True,
+) -> SeparationResult:
+    lead_model_id = DEFAULT_LEAD_MODEL if lead_only else None
+    effective_dereverb = resolve_dereverb_model(dereverb_req, models_dir=models_dir)
+
+    stage_bars: dict[str, StageBarSpec] = {
+        "separate": StageBarSpec(f"Separating ({model_id})"),
+        "lead": StageBarSpec(f"Isolating lead ({lead_model_id})"),
+        "dereverb": StageBarSpec(f"De-reverbing ({effective_dereverb})"),
+    }
+    with StageProgressController(ui, stage_bars) as progress:
+        res = separate_audio(
+            input_wav,
+            work_dir,
+            model_id=model_id,
+            lead_model_id=lead_model_id,
+            dereverb_model_id=effective_dereverb,
+            models_dir=models_dir,
+            overlap=overlap,
+            num_threads=threads,
+            on_stage=progress.on_stage,
+            on_progress=progress.on_progress,
+        )
+
+    if ui.quiet:
+        if emit_quiet:
+            print(f"vocals -> {sanitize_text(res.vocals_path)}")
+            print(f"instrumental -> {sanitize_text(res.instrumental_path)}")
+            if res.vocals_backing_path is not None:
+                print(f"vocals_backing -> {sanitize_text(res.vocals_backing_path)}")
+            if res.vocals_wet_path is not None:
+                print(f"vocals_wet -> {sanitize_text(res.vocals_wet_path)}")
+        return res
+
+    print_separation_summary(ui, res)
     return res
 
 
@@ -310,47 +316,14 @@ def handle_separate(args: argparse.Namespace, ui: TerminalUI) -> int:
     return 0
 
 
-def run_analyze_step(
+def print_analysis_summary(
     ui: TerminalUI,
-    *,
-    input_wav: Path,
-    work_dir: Path,
-    fmin: float = DEFAULT_FMIN_HZ,
-    fmax: float = DEFAULT_FMAX_HZ,
-    confidence: float = DEFAULT_CONFIDENCE_THRESHOLD,
-    threads: int = 2,
-    vocalise_ir: Path | None = None,
-    vowel: str = "ɑ",
-    emit_quiet: bool = True,
-) -> tuple[VocalAnalysis, Path | None]:
-    with StageProgressController(
-        ui,
-        {"f0": StageBarSpec("Detecting pitch (SwiftF0)")},
-    ) as progress:
-        analysis, out_json = analyze_vocals(
-            input_wav,
-            work_dir,
-            fmin=fmin,
-            fmax=fmax,
-            confidence_threshold=confidence,
-            num_threads=threads,
-            on_stage=progress.on_stage,
-            on_progress=progress.on_progress,
-        )
-
-    vocalise_path: Path | None = None
-    if vocalise_ir is not None:
-        ir = build_vocalise_song_ir(analysis, vowel=vowel)
-        vocalise_path = save_song_ir(ir, vocalise_ir)
-
+    analysis: VocalAnalysis,
+    out_json: Path | None = None,
+    vocalise_path: Path | None = None,
+) -> None:
     if ui.quiet:
-        if emit_quiet:
-            if out_json is not None:
-                print(f"analysis -> {sanitize_text(out_json)}")
-            if vocalise_path is not None:
-                print(f"vocalise_ir -> {sanitize_text(vocalise_path)}")
-        return analysis, out_json
-
+        return
     n_frames = len(analysis.frames.f0_hz or ())
     ctrl_hz = analysis.sample_rate / analysis.hop_samples
     if (
@@ -411,6 +384,50 @@ def run_analyze_step(
 
     ui.section("Vocal Analysis")
     ui.kv_block(rows)
+
+
+def run_analyze_step(
+    ui: TerminalUI,
+    *,
+    input_wav: Path,
+    work_dir: Path,
+    fmin: float = DEFAULT_FMIN_HZ,
+    fmax: float = DEFAULT_FMAX_HZ,
+    confidence: float = DEFAULT_CONFIDENCE_THRESHOLD,
+    threads: int = 2,
+    vocalise_ir: Path | None = None,
+    vowel: str = "ɑ",
+    emit_quiet: bool = True,
+) -> tuple[VocalAnalysis, Path | None]:
+    with StageProgressController(
+        ui,
+        {"f0": StageBarSpec("Detecting pitch (SwiftF0)")},
+    ) as progress:
+        analysis, out_json = analyze_vocals(
+            input_wav,
+            work_dir,
+            fmin=fmin,
+            fmax=fmax,
+            confidence_threshold=confidence,
+            num_threads=threads,
+            on_stage=progress.on_stage,
+            on_progress=progress.on_progress,
+        )
+
+    vocalise_path: Path | None = None
+    if vocalise_ir is not None:
+        ir = build_vocalise_song_ir(analysis, vowel=vowel)
+        vocalise_path = save_song_ir(ir, vocalise_ir)
+
+    if ui.quiet:
+        if emit_quiet:
+            if out_json is not None:
+                print(f"analysis -> {sanitize_text(out_json)}")
+            if vocalise_path is not None:
+                print(f"vocalise_ir -> {sanitize_text(vocalise_path)}")
+        return analysis, out_json
+
+    print_analysis_summary(ui, analysis, out_json, vocalise_path)
     return analysis, out_json
 
 
@@ -444,6 +461,39 @@ def handle_align(args: argparse.Namespace, ui: TerminalUI) -> int:
         windows=windows,
     )
     return 0
+
+
+def print_transcript_summary(ui: TerminalUI, res: TranscribeResult) -> None:
+    if ui.quiet:
+        return
+    tr = res.transcript
+    lang_desc = tr.language
+    if tr.language == "auto" and tr.detected_language:
+        lang_desc = f"auto -> {tr.detected_language}"
+    word_count = len(tr.text.split()) if tr.text else 0
+    preview_raw = " / ".join(s.text for s in tr.segments)
+    preview = preview_raw[:77] + "..." if len(preview_raw) > 80 else preview_raw
+
+    rows: list[tuple[str, object]] = [
+        ("Language", lang_desc),
+        ("Model", tr.model_id),
+        ("Duration", format_duration(tr.duration_sec)),
+        ("Content", f"{len(tr.segments)} segments, {word_count} words"),
+    ]
+    if preview:
+        rows.append(("Preview", preview))
+    if res.transcript_path is not None:
+        tr_size = res.transcript_path.stat().st_size if res.transcript_path.is_file() else 0
+        rows.append(("Transcript", f"{res.transcript_path} ({format_bytes(tr_size)})"))
+    if res.lyrics_path is not None:
+        lyr_size = res.lyrics_path.stat().st_size if res.lyrics_path.is_file() else 0
+        rows.append(("Lyrics TXT", f"{res.lyrics_path} ({format_bytes(lyr_size)})"))
+    if tr.elapsed_sec is not None:
+        rtf = tr.duration_sec / max(tr.elapsed_sec, 1e-6)
+        rows.append(("Elapsed", f"{format_duration(tr.elapsed_sec)} ({rtf:.1f}x realtime)"))
+
+    ui.section("Lyrics Transcript")
+    ui.kv_block(rows)
 
 
 def run_transcribe_step(
@@ -488,33 +538,7 @@ def run_transcribe_step(
                 print(f"lyrics -> {sanitize_text(res.lyrics_path)}")
         return res
 
-    lang_desc = tr.language
-    if tr.language == "auto" and tr.detected_language:
-        lang_desc = f"auto -> {tr.detected_language}"
-    word_count = len(tr.text.split()) if tr.text else 0
-    preview_raw = " / ".join(s.text for s in tr.segments)
-    preview = preview_raw[:77] + "..." if len(preview_raw) > 80 else preview_raw
-
-    rows: list[tuple[str, object]] = [
-        ("Language", lang_desc),
-        ("Model", tr.model_id),
-        ("Duration", format_duration(tr.duration_sec)),
-        ("Content", f"{len(tr.segments)} segments, {word_count} words"),
-    ]
-    if preview:
-        rows.append(("Preview", preview))
-    if res.transcript_path is not None:
-        tr_size = res.transcript_path.stat().st_size if res.transcript_path.is_file() else 0
-        rows.append(("Transcript", f"{res.transcript_path} ({format_bytes(tr_size)})"))
-    if res.lyrics_path is not None:
-        lyr_size = res.lyrics_path.stat().st_size if res.lyrics_path.is_file() else 0
-        rows.append(("Lyrics TXT", f"{res.lyrics_path} ({format_bytes(lyr_size)})"))
-    if tr.elapsed_sec is not None:
-        rtf = tr.duration_sec / max(tr.elapsed_sec, 1e-6)
-        rows.append(("Elapsed", f"{format_duration(tr.elapsed_sec)} ({rtf:.1f}x realtime)"))
-
-    ui.section("Lyrics Transcript")
-    ui.kv_block(rows)
+    print_transcript_summary(ui, res)
     return res
 
 

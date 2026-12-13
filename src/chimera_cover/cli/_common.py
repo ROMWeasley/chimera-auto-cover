@@ -298,6 +298,45 @@ class StageProgressController:
                 self.close()
 
 
+def print_alignment_summary(
+    ui: TerminalUI,
+    alignment: LyricsAlignment,
+    out_json: Path | None = None,
+) -> None:
+    if ui.quiet:
+        return
+    n_lines = len({w.line_index for w in alignment.words})
+    diag = alignment.diagnostics
+    mode_label = "anchored" if (diag is not None and diag.windowed) else "global"
+    rows: list[tuple[str, object]] = [
+        ("Language", alignment.language),
+        ("Model", alignment.model_id),
+        ("Mode", mode_label),
+        (
+            "Duration",
+            f"{format_duration(alignment.duration_sec)} ({alignment.frame_duration_sec * 1000.0:.1f} ms/frame)",
+        ),
+        ("Words", f"{len(alignment.words)} words across {n_lines} lines"),
+        ("Mean conf", f"{alignment.mean_confidence * 100.0:.1f}%"),
+    ]
+    if diag is not None and diag.active_frame_coverage is not None:
+        rows.append(("Coverage", f"{diag.active_frame_coverage * 100.0:.1f}% of active vocal frames"))
+    if alignment.words:
+        rows.append(("Span", f"{alignment.words[0].start_sec:.2f}s - {alignment.words[-1].end_sec:.2f}s"))
+    if out_json is not None:
+        json_size = out_json.stat().st_size if out_json.is_file() else 0
+        rows.append(("Alignment", f"{out_json} ({format_bytes(json_size)})"))
+    if alignment.elapsed_sec is not None:
+        rtf = alignment.duration_sec / max(alignment.elapsed_sec, 1e-6)
+        rows.append(("Elapsed", f"{format_duration(alignment.elapsed_sec)} ({rtf:.1f}x realtime)"))
+
+    ui.section("Lyrics Alignment")
+    ui.kv_block(rows)
+    if diag is not None:
+        for warning in diag.warnings:
+            ui.warn(warning)
+
+
 def run_align_step(
     ui: TerminalUI,
     *,
@@ -334,34 +373,5 @@ def run_align_step(
             print(f"alignment -> {sanitize_text(out_json)} ({len(alignment.words)} words)")
         return alignment, out_json
 
-    n_lines = len({w.line_index for w in alignment.words})
-    diag = alignment.diagnostics
-    mode_label = "anchored" if (diag is not None and diag.windowed) else "global"
-    rows: list[tuple[str, object]] = [
-        ("Language", alignment.language),
-        ("Model", alignment.model_id),
-        ("Mode", mode_label),
-        (
-            "Duration",
-            f"{format_duration(alignment.duration_sec)} ({alignment.frame_duration_sec * 1000.0:.1f} ms/frame)",
-        ),
-        ("Words", f"{len(alignment.words)} words across {n_lines} lines"),
-        ("Mean conf", f"{alignment.mean_confidence * 100.0:.1f}%"),
-    ]
-    if diag is not None and diag.active_frame_coverage is not None:
-        rows.append(("Coverage", f"{diag.active_frame_coverage * 100.0:.1f}% of active vocal frames"))
-    if alignment.words:
-        rows.append(("Span", f"{alignment.words[0].start_sec:.2f}s - {alignment.words[-1].end_sec:.2f}s"))
-    if out_json is not None:
-        json_size = out_json.stat().st_size if out_json.is_file() else 0
-        rows.append(("Alignment", f"{out_json} ({format_bytes(json_size)})"))
-    if alignment.elapsed_sec is not None:
-        rtf = alignment.duration_sec / max(alignment.elapsed_sec, 1e-6)
-        rows.append(("Elapsed", f"{format_duration(alignment.elapsed_sec)} ({rtf:.1f}x realtime)"))
-
-    ui.section("Lyrics Alignment")
-    ui.kv_block(rows)
-    if diag is not None:
-        for warning in diag.warnings:
-            ui.warn(warning)
+    print_alignment_summary(ui, alignment, out_json)
     return alignment, out_json
