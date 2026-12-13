@@ -48,6 +48,7 @@ LPC_MERGE_SEP_HZ = 180.0
 LPC_MIN_HI_LO_RATIO = 1e-3
 LPC_MIN_VALID_FRAMES = 8
 LPC_MAX_SAMPLE_FRAMES = 200
+LPC_MAX_RELIABLE_F0_HZ = 350.0
 
 BODY_F0_MALE_HZ = 155.0
 BODY_F0_FEMALE_HZ = 235.0
@@ -57,6 +58,9 @@ BODY_F4_MALE_HZ = 3_550.0
 BODY_F4_FEMALE_HZ = 4_080.0
 BODY_F0_BLEND_WEIGHT = 0.55
 BODY_FORMANT_BLEND_WEIGHT = 0.45
+BODY_HIGH_F0_LPC_START_HZ = 350.0
+BODY_HIGH_F0_LPC_END_HZ = 500.0
+BODY_HIGH_F0_FORMANT_MIN_WEIGHT = 0.10
 FORMANT_SEMITONE_SCALE_EXP = 0.022
 
 _NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
@@ -430,6 +434,11 @@ def estimate_vocal_formants(
         rms_thr = float(np.percentile(rms_arr[mask], 25))
         mask = mask & (rms_arr >= rms_thr)
 
+    low_f0_mask = mask & (f0_arr <= LPC_MAX_RELIABLE_F0_HZ)
+    if np.count_nonzero(low_f0_mask) >= LPC_MIN_VALID_FRAMES:
+        # Avoid sparse-harmonic LPC formant underestimation on soprano/high-register frames (> 350 Hz).
+        mask = low_f0_mask
+
     idxs = np.flatnonzero(mask)
     if idxs.size < LPC_MIN_VALID_FRAMES:
         return None, None
@@ -602,7 +611,20 @@ def estimate_body_mix(
 
     if formant_scores:
         female_formant = sum(formant_scores) / len(formant_scores)
-        female = BODY_F0_BLEND_WEIGHT * female_f0 + BODY_FORMANT_BLEND_WEIGHT * female_formant
+        if anchor_f0 > BODY_HIGH_F0_LPC_START_HZ:
+            hi_t = min(
+                1.0,
+                (anchor_f0 - BODY_HIGH_F0_LPC_START_HZ)
+                / (BODY_HIGH_F0_LPC_END_HZ - BODY_HIGH_F0_LPC_START_HZ),
+            )
+            formant_weight = BODY_FORMANT_BLEND_WEIGHT + (
+                BODY_HIGH_F0_FORMANT_MIN_WEIGHT - BODY_FORMANT_BLEND_WEIGHT
+            ) * hi_t
+            f0_weight = 1.0 - formant_weight
+        else:
+            f0_weight = BODY_F0_BLEND_WEIGHT
+            formant_weight = BODY_FORMANT_BLEND_WEIGHT
+        female = f0_weight * female_f0 + formant_weight * female_formant
     else:
         female = female_f0
 

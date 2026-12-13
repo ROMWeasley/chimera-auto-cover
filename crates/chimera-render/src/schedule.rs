@@ -16,6 +16,17 @@ const HIGH_F0_JAW_FULL_HZ: f64 = 750.0;
 const HIGH_F0_JAW_MIN_FLOOR: f64 = 0.55;
 const HIGH_F0_JAW_MAX_FLOOR: f64 = 1.50;
 const HIGH_F0_LIP_AP_CAP: f64 = 1.80;
+const FAST_VOWEL_THRESHOLD_SEC: f64 = 0.14;
+const MIN_FAST_GESTURE_SCALE: f64 = 0.35;
+const MIN_CONSONANT_RAMP_SEC: f64 = 0.008;
+const MIN_RELEASE_HOLD_SEC: f64 = 0.012;
+const MIN_ASPIRATION_RAMP_OUT_SEC: f64 = 0.010;
+const DOMINANT_CONSONANT_MIN_STRENGTH: f64 = 30.0;
+const VOWEL_NEIGHBOR_MARGIN_SEC: f64 = 0.06;
+const MAX_FRICATIVE_LEAD_TRIM_SEC: f64 = 0.015;
+const MAX_FRICATIVE_TAIL_TRIM_SEC: f64 = 0.005;
+const MIN_ABDUCTION_SPAN_SEC: f64 = 0.010;
+const OVERLAP_GAP_CAP_SEC: f64 = 0.08;
 
 pub(crate) fn midi_to_hz(midi: f64) -> f64 {
     440.0 * 2.0f64.powf((midi - 69.0) / 12.0)
@@ -156,6 +167,110 @@ pub(crate) fn apply_high_f0_jaw_modification(g: &mut Gesture, f0_hz: f64) {
     }
 }
 
+/// Tighten consonant closure ramps, release holds, and fricative abductions on fast passages.
+pub(crate) fn tighten_fast_consonants(gestures: &mut [Gesture]) {
+    let vowels: Vec<(f64, f64, f64)> = gestures
+        .iter()
+        .filter(|g| {
+            g.strength <= 2.0
+                && g.targets.has(ArticKey::Jaw)
+                && g.targets.has(ArticKey::TbX)
+                && g.targets.has(ArticKey::TbY)
+        })
+        .map(|g| (g.t0, g.t1, (g.t1 - g.t0).max(0.0)))
+        .collect();
+    if vowels.is_empty() {
+        return;
+    }
+
+    for g in gestures.iter_mut() {
+        if g.targets.has(ControlKey::F0) || g.targets.has(ControlKey::BREATH) {
+            continue;
+        }
+        let min_v_dur = vowels
+            .iter()
+            .filter(|&&(v0, v1, _)| {
+                v1 >= g.t0 - VOWEL_NEIGHBOR_MARGIN_SEC && v0 <= g.t1 + VOWEL_NEIGHBOR_MARGIN_SEC
+            })
+            .map(|&(_, _, dur)| dur)
+            .min_by(|a, b| a.total_cmp(b));
+        let Some(v_dur) = min_v_dur else {
+            continue;
+        };
+        if v_dur >= FAST_VOWEL_THRESHOLD_SEC {
+            continue;
+        }
+        let scale = (v_dur / FAST_VOWEL_THRESHOLD_SEC).clamp(MIN_FAST_GESTURE_SCALE, 1.0);
+
+        if g.strength >= DOMINANT_CONSONANT_MIN_STRENGTH {
+            g.ramp_in = (g.ramp_in * scale).max(MIN_CONSONANT_RAMP_SEC);
+            g.ramp_out = (g.ramp_out * scale).max(MIN_CONSONANT_RAMP_SEC);
+            g.release_hold = g.release_hold.map(|h| (h * scale).max(MIN_RELEASE_HOLD_SEC));
+        } else if g.targets.has(ControlKey::ABDUCTION) {
+            let label = g.label_str();
+            if matches!(label, "voiceless" | "voiced frication" | "h" | "stop-like ð") {
+                g.ramp_in = (g.ramp_in * scale).max(MIN_CONSONANT_RAMP_SEC);
+                g.ramp_out = (g.ramp_out * scale).max(MIN_CONSONANT_RAMP_SEC);
+                if let Some(&(_, v1, _)) = vowels
+                    .iter()
+                    .find(|&&(v0, v1, dur)| dur < FAST_VOWEL_THRESHOLD_SEC && v0 < g.t0 && v1 > g.t0)
+                {
+                    let trimmed = (g.t0 + MAX_FRICATIVE_LEAD_TRIM_SEC)
+                        .min(v1)
+                        .min(g.t1 - MIN_ABDUCTION_SPAN_SEC);
+                    if trimmed > g.t0 {
+                        g.t0 = trimmed;
+                    }
+                }
+                if let Some(&(v0, _, _)) = vowels
+                    .iter()
+                    .find(|&&(v0, v1, dur)| dur < FAST_VOWEL_THRESHOLD_SEC && v0 < g.t1 && v1 > g.t1)
+                {
+                    let trimmed = (g.t1 - MAX_FRICATIVE_TAIL_TRIM_SEC)
+                        .max(v0)
+                        .max(g.t0 + MIN_ABDUCTION_SPAN_SEC);
+                    if trimmed < g.t1 {
+                        g.t1 = trimmed;
+                    }
+                }
+            } else if label == "aspiration" && g.ramp_out > MIN_ASPIRATION_RAMP_OUT_SEC {
+                g.ramp_out = (g.ramp_out * scale).max(MIN_ASPIRATION_RAMP_OUT_SEC);
+            }
+        }
+    }
+
+    let mut dom_indices: Vec<usize> = gestures
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, g)| (g.strength >= DOMINANT_CONSONANT_MIN_STRENGTH).then_some(idx))
+        .collect();
+    dom_indices.sort_by(|&a, &b| gestures[a].t0.total_cmp(&gestures[b].t0));
+
+    for pair in dom_indices.windows(2) {
+        let prev_idx = pair[0];
+        let next_idx = pair[1];
+        let prev_t0 = gestures[prev_idx].t0;
+        let prev_t1 = gestures[prev_idx].t1;
+        let next_t0 = gestures[next_idx].t0;
+        let next_t1 = gestures[next_idx].t1;
+        let has_fast_vowel = vowels.iter().any(|&(v0, v1, dur)| {
+            let mid = 0.5 * (v0 + v1);
+            dur < FAST_VOWEL_THRESHOLD_SEC && mid >= prev_t0 && mid <= next_t1
+        });
+        let gap = next_t0 - prev_t1;
+        if has_fast_vowel && gap < OVERLAP_GAP_CAP_SEC {
+            let cap = (0.40 * gap.max(0.0)).max(MIN_CONSONANT_RAMP_SEC);
+            gestures[prev_idx].ramp_out = gestures[prev_idx].ramp_out.min(cap);
+            gestures[next_idx].ramp_in = gestures[next_idx].ramp_in.min(cap);
+            if gap <= 0.015 {
+                gestures[prev_idx].release_hold = gestures[prev_idx]
+                    .release_hold
+                    .map(|h| h.min(MIN_RELEASE_HOLD_SEC));
+            }
+        }
+    }
+}
+
 /// Trim trailing phrase `exhale` abduction before the next phrase's earliest consonant onset.
 pub(crate) fn trim_exhale_before(gestures: &mut Vec<Gesture>, next_onset: f64) {
     gestures.retain_mut(|g| {
@@ -190,7 +305,7 @@ pub(crate) fn plan_phrase(
     resolved_f0: Option<&[f64]>,
     hop_sec: f64,
 ) -> PlannedPhrase {
-    let plan = plan_song(
+    let mut plan = plan_song(
         &phrase.notes,
         &SongOptions {
             body: voice_cfg.body,
@@ -199,6 +314,7 @@ pub(crate) fn plan_phrase(
             vibrato: if continuous_f0 { 0.0 } else { phrase.vibrato_cents },
         },
     );
+    tighten_fast_consonants(&mut plan.gestures);
 
     let mut earliest_breath_t0: Option<f64> = None;
     let mut breath_start: Option<f64> = None;
@@ -208,11 +324,11 @@ pub(crate) fn plan_phrase(
 
     for mut g in plan.gestures {
         if g.targets.has(ControlKey::BREATH) {
-            let t0 = g.t0;
-            let start = g.t0 - g.ramp_in;
+            // Subtract breath.ramp_in (40 ms) so preceding exhale clears before lung pressure rises.
+            let breath_onset = (g.t0 - g.ramp_in).max(0.0);
             let end = g.end();
-            earliest_breath_t0 = Some(earliest_breath_t0.map_or(t0, |cur| cur.min(t0)));
-            breath_start = Some(breath_start.map_or(start, |cur| cur.min(start)));
+            earliest_breath_t0 = Some(earliest_breath_t0.map_or(breath_onset, |cur| cur.min(breath_onset)));
+            breath_start = Some(breath_start.map_or(breath_onset, |cur| cur.min(breath_onset)));
             breath_end = Some(breath_end.map_or(end, |cur| cur.max(end)));
         }
 
@@ -440,6 +556,12 @@ mod tests {
         let mut planned_1 = plan_phrase(&p1, &cfg, 0.0, true, None, 0.01);
         let planned_2 = plan_phrase(&p2, &cfg, 0.0, true, None, 0.01);
         let next_onset = planned_2.earliest_breath_t0.expect("missing breath onset");
+        let breath_g = planned_2
+            .gestures
+            .iter()
+            .find(|g| g.targets.has(ControlKey::BREATH))
+            .expect("missing breath gesture");
+        assert!((next_onset - (breath_g.t0 - breath_g.ramp_in).max(0.0)).abs() < 1e-9);
         let had_overlapping_exhale = planned_1
             .gestures
             .iter()
@@ -454,6 +576,63 @@ mod tests {
                 .filter(|g| g.label_str() == EXHALE_LABEL)
                 .all(|g| g.end() <= next_onset + 1e-9)
         );
+    }
+
+    #[test]
+    fn tightens_fast_consonant_ramps_release_hold_and_fricative_abductions() {
+        let cfg = VoiceConfig::default();
+        let fast_phrase = Phrase {
+            t0_sec: 0.30,
+            vibrato_cents: 0.0,
+            notes: vec![
+                SungNote {
+                    midi: 60.0,
+                    beats: 0.09,
+                    syl: syl("it", &[], "ɪ", &["t"], true, false),
+                },
+                SungNote {
+                    midi: 62.0,
+                    beats: 0.09,
+                    syl: syl("if", &[], "ɪ", &["f"], true, true),
+                },
+            ],
+        };
+        let slow_phrase = Phrase {
+            t0_sec: 0.30,
+            vibrato_cents: 0.0,
+            notes: vec![SungNote {
+                midi: 60.0,
+                beats: 0.50,
+                syl: syl("it", &[], "ɪ", &["t"], true, true),
+            }],
+        };
+
+        let fast_planned = plan_phrase(&fast_phrase, &cfg, 0.0, true, None, 0.01);
+        let slow_planned = plan_phrase(&slow_phrase, &cfg, 0.0, true, None, 0.01);
+
+        let fast_dom = fast_planned
+            .gestures
+            .iter()
+            .find(|g| g.strength >= DOMINANT_CONSONANT_MIN_STRENGTH)
+            .expect("missing fast dominant consonant");
+        let slow_dom = slow_planned
+            .gestures
+            .iter()
+            .find(|g| g.strength >= DOMINANT_CONSONANT_MIN_STRENGTH)
+            .expect("missing slow dominant consonant");
+
+        assert!(fast_dom.ramp_in < slow_dom.ramp_in);
+        assert!(fast_dom.ramp_out < slow_dom.ramp_out);
+        assert!(fast_dom.release_hold.unwrap() < slow_dom.release_hold.unwrap());
+        assert!((slow_dom.release_hold.unwrap() - 0.045).abs() < 1e-9);
+
+        let fast_fric = fast_planned
+            .gestures
+            .iter()
+            .find(|g| g.targets.has(ControlKey::ABDUCTION) && g.label_str() == "voiceless")
+            .expect("missing fast fricative abduction");
+        assert!(fast_fric.ramp_in < 0.03);
+        assert!(fast_fric.ramp_out < 0.03);
     }
 
     #[test]

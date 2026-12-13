@@ -18,6 +18,7 @@ from chimera_cover.ir import (
     BodyMix,
     FrameTracks,
     Phrase,
+    Segment,
     SongIR,
     SungNote,
     Syllable,
@@ -61,6 +62,18 @@ FAST_NOTE_THRESHOLD_SEC = 0.14
 VOICE_LAG_ASPIRATED_STOP_SEC = 0.035
 VOICE_LAG_AFFRICATE_SEC = 0.030
 VOICE_LAG_VOICELESS_FRICATIVE_SEC = 0.025
+FAST_VOT_SLOT_THRESHOLD_SEC = 0.25
+FAST_VOT_SLOT_FRACTION = 0.18
+MIN_FAST_VOT_SEC = 0.012
+MAX_FAST_VOT_SEC = 0.045
+SPIKY_SHORT_WORD_MAX_SEC = 0.06
+SHORT_WORD_MAX_BRIDGE_GAP_SEC = 0.45
+SHORT_WORD_SILENCE_SPLIT_MIN_SEC = 0.25
+SHORT_VOICELESS_CODA_MIN_PHRASE_FINAL_SEC = 0.11
+SHORT_OPEN_MIN_PHRASE_FINAL_SEC = 0.08
+SHORT_VOICELESS_CODA_SLOT_SEC = 0.12
+SHORT_VOICELESS_CODA_MAX_SHARE = 0.30
+CHIMERA_MIN_CONSONANT_DUR_SEC = 0.025
 MAX_TAIL_EXTENSION_SEC = 0.55
 PHRASE_TAIL_CLEARANCE_SEC = 0.12
 TAIL_PRESSURE_THRESHOLD_CMH2O = 4.8
@@ -122,6 +135,7 @@ _CHIMERA_CONSONANT_DUR_SEC: dict[str, float] = {
 _ASPIRATED_STOP_IPAS = frozenset({"p", "t", "k", "t̪"})
 _VOICELESS_AFFRICATE_IPAS = frozenset({"tʃ", "ts", "pf"})
 _VOICELESS_FRICATIVE_IPAS = frozenset({"f", "θ", "s", "ʃ", "ç", "x", "χ", "h"})
+_VOICELESS_CODA_IPAS = _ASPIRATED_STOP_IPAS | _VOICELESS_AFFRICATE_IPAS | _VOICELESS_FRICATIVE_IPAS
 
 
 class PlanError(RuntimeError):
@@ -363,11 +377,25 @@ def group_words_into_phrases(
     for curr in words[1:]:
         prev = phrases[-1][-1]
         gap = max(0.0, curr.start_sec - prev.end_sec)
-        split = (
-            gap > phrase_gap_sec
-            or (curr.line_index != prev.line_index and gap >= line_break_gap_sec)
-            or (gap >= SILENCE_GAP_MIN_SEC and _gap_is_acoustically_silent(analysis, prev.end_sec, curr.start_sec))
-        )
+        prev_is_spiky = (prev.end_sec - prev.start_sec) <= SPIKY_SHORT_WORD_MAX_SEC
+        curr_is_spiky = (curr.end_sec - curr.start_sec) <= SPIKY_SHORT_WORD_MAX_SEC
+        silent_gap = gap >= SILENCE_GAP_MIN_SEC and _gap_is_acoustically_silent(analysis, prev.end_sec, curr.start_sec)
+        if (
+            (prev_is_spiky or curr_is_spiky)
+            and curr.line_index == prev.line_index
+            and phrase_gap_sec >= SILENCE_GAP_MIN_SEC
+        ):
+            split = (
+                gap > SHORT_WORD_MAX_BRIDGE_GAP_SEC
+                or (silent_gap and gap >= SHORT_WORD_SILENCE_SPLIT_MIN_SEC)
+                or (silent_gap and gap > phrase_gap_sec)
+            )
+        else:
+            split = (
+                gap > phrase_gap_sec
+                or (curr.line_index != prev.line_index and gap >= line_break_gap_sec)
+                or silent_gap
+            )
         if split:
             phrases.append([curr])
         else:
@@ -424,6 +452,66 @@ def estimate_onset_duration_sec(syl: Syllable) -> float:
     return round(total, 4)
 
 
+def _annotate_fast_stop_segments(segments: list[Segment], target_vot: float) -> list[Segment]:
+    """Set compact VOT and short_ramp on aspirated stops unless preceded by /s/ or /ʃ/."""
+    updated: list[Segment] = []
+    for idx, seg in enumerate(segments):
+        prev_ipa = segments[idx - 1].ipa if idx > 0 else ""
+        if (
+            seg.ipa in _ASPIRATED_STOP_IPAS
+            and seg.aspirated is not False
+            and seg.vot is None
+            and prev_ipa not in ("s", "ʃ")
+        ):
+            updated.append(replace(seg, vot=target_vot, short_ramp=True))
+        else:
+            updated.append(seg)
+    return updated
+
+
+def configure_fast_consonant_vot(syl: Syllable, slot_dur_sec: float) -> None:
+    """Populate Segment.vot and short_ramp=True on fast syllables so aspirated stops don't swallow vowels."""
+    if syl.melisma is True or slot_dur_sec >= FAST_VOT_SLOT_THRESHOLD_SEC:
+        return
+    target_vot = round(
+        min(MAX_FAST_VOT_SEC, max(MIN_FAST_VOT_SEC, FAST_VOT_SLOT_FRACTION * slot_dur_sec)),
+        4,
+    )
+    if syl.onset:
+        syl.onset = _annotate_fast_stop_segments(syl.onset, target_vot)
+    if syl.coda:
+        syl.coda = _annotate_fast_stop_segments(syl.coda, target_vot)
+
+
+def protect_short_voiceless_coda(syl: Syllable, slot_dur_sec: float) -> None:
+    """Cap voiceless coda consonant durations on short syllables so the vowel retains vocalized room."""
+    if not syl.coda or slot_dur_sec >= SHORT_VOICELESS_CODA_SLOT_SEC:
+        return
+    if not any(seg.ipa in _VOICELESS_CODA_IPAS for seg in syl.coda):
+        return
+
+    base_durs = [
+        seg.dur
+        if seg.dur is not None
+        else _CHIMERA_CONSONANT_DUR_SEC.get(seg.ipa, DEFAULT_CONSONANT_DUR_SEC) * SUNG_CONSONANT_SCALE
+        for seg in syl.coda
+    ]
+    total_coda = sum(base_durs)
+    budget = max(CHIMERA_MIN_CONSONANT_DUR_SEC * len(syl.coda), SHORT_VOICELESS_CODA_MAX_SHARE * slot_dur_sec)
+    if total_coda <= budget or total_coda <= 0.0:
+        return
+
+    scale = budget / total_coda
+    updated_coda: list[Segment] = []
+    for seg, base_dur in zip(syl.coda, base_durs, strict=True):
+        if seg.ipa in _VOICELESS_CODA_IPAS:
+            scaled_dur = round(max(CHIMERA_MIN_CONSONANT_DUR_SEC, base_dur * scale), 4)
+            updated_coda.append(replace(seg, dur=scaled_dur))
+        else:
+            updated_coda.append(seg)
+    syl.coda = updated_coda
+
+
 def compute_voice_lag_sec(syl: Syllable, slot_dur_sec: float) -> float | None:
     """Compute CHIMERA voice_lag for voiceless stops/affricates/fricatives so vowels hit the beat."""
     if syl.melisma is True or not syl.onset or slot_dur_sec <= MIN_SYLLABLE_FLOOR_SEC:
@@ -432,7 +520,10 @@ def compute_voice_lag_sec(syl: Syllable, slot_dur_sec: float) -> float | None:
     prev_ipa = syl.onset[-2].ipa if len(syl.onset) >= 2 else ""
 
     if last.ipa in _ASPIRATED_STOP_IPAS and last.aspirated is not False and prev_ipa not in ("s", "ʃ"):
-        raw, cap = VOICE_LAG_ASPIRATED_STOP_SEC, 0.35 * slot_dur_sec
+        raw = VOICE_LAG_ASPIRATED_STOP_SEC
+        if last.vot is not None:
+            raw = min(raw, last.vot + 0.010)
+        cap = 0.35 * slot_dur_sec
     elif last.ipa in _VOICELESS_AFFRICATE_IPAS:
         raw, cap = VOICE_LAG_AFFRICATE_SEC, 0.35 * slot_dur_sec
     elif last.ipa in _VOICELESS_FRICATIVE_IPAS:
@@ -733,7 +824,15 @@ def build_song_ir(
                 )
                 core_dur = max(MIN_WORD_SLOT_SEC, word_core_end - cursor)
                 total_slot_dur = max(core_dur, extended_end - cursor)
-                phrase_word_ends.append(max(word.end_sec, extended_end))
+                has_voiceless_coda = any(seg.ipa in _VOICELESS_CODA_IPAS for seg in syls[-1].coda)
+                min_final_dur = (
+                    SHORT_VOICELESS_CODA_MIN_PHRASE_FINAL_SEC
+                    if has_voiceless_coda
+                    else SHORT_OPEN_MIN_PHRASE_FINAL_SEC
+                )
+                if total_slot_dur < min_final_dur and max_tail_end > cursor:
+                    total_slot_dur = round(min(min_final_dur, max(total_slot_dur, max_tail_end - cursor)), 4)
+                phrase_word_ends.append(max(word.end_sec, extended_end, round(cursor + total_slot_dur, 4)))
 
             # Allocate multi-syllable durations inside the aligned word core before appending any trailing gap.
             weights = syllable_duration_weights(syls, is_phrase_final=is_last_word)
@@ -747,6 +846,8 @@ def build_song_ir(
                 syl_start = cursor
                 syl.word_end = s_idx == len(syls) - 1
                 syl.phrase_end = False
+                configure_fast_consonant_vot(syl, dur)
+                protect_short_voiceless_coda(syl, dur)
                 syl.voice_lag = compute_voice_lag_sec(syl, dur)
 
                 if notes and (syl.onset or notes[-1].syl.coda):

@@ -515,3 +515,36 @@ def test_estimate_vocal_formants_local_snippet_parity_48k_and_44k(
         assert f3 == pytest.approx(2_440.0, abs=150.0)
         assert f4 == pytest.approx(3_450.0, abs=180.0)
         assert max_seen_len < int(0.10 * sr)
+
+
+def test_single_pass_pressure_burst_and_high_f0_lpc_weighting() -> None:
+    sr = 48_000
+    dur = 0.6
+    t = np.arange(round(sr * dur), dtype=np.float64) / sr
+    t_grid = np.arange(0.0, dur, 0.01)
+    f0_grid = np.full_like(t_grid, 220.0)
+    voiced_grid = np.ones_like(t_grid, dtype=bool)
+
+    # Loud steady carrier + short 40 ms burst after silence at [0.20s, 0.24s].
+    burst_env = np.where((t >= 0.20) & (t < 0.24), 0.35, np.where(t >= 0.42, 0.35, 0.0))
+    burst_wave = (burst_env * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+    _, p_burst, _, _, _ = extract_acoustic_controls(burst_wave, sr, t_grid, f0_grid, voiced_grid)
+    burst_peak = float(np.max(p_burst[(t_grid >= 0.20) & (t_grid <= 0.25)]))
+    assert burst_peak > 6.5
+
+    # High-F0 (> 350 Hz) body_mix de-weights noisy low LPC formants in favor of F0 register.
+    body_high_450 = estimate_body_mix(450.0, f0_hz=np.full(50, 450.0), f3_hz=2_550.0, f4_hz=3_550.0)
+    assert body_high_450.female > 0.75
+    body_high_500 = estimate_body_mix(500.0, f0_hz=np.full(50, 500.0), f3_hz=2_550.0, f4_hz=3_550.0)
+    assert body_high_500.female >= 0.90
+
+    # Mixed-register vocal prefers <= 350 Hz frames for LPC formant estimation when enough exist.
+    low_wav = _synth_formant_vowel(160.0, [730.0, 1_090.0, 2_440.0, 3_450.0], [70.0, 90.0, 120.0, 150.0], dur_sec=0.8, sr=sr)
+    hi_wav = _synth_formant_vowel(450.0, [900.0, 1_300.0, 2_950.0, 4_050.0], [80.0, 100.0, 130.0, 160.0], dur_sec=0.8, sr=sr)
+    combo = np.concatenate([low_wav, hi_wav])
+    ts = np.arange(0.05, 1.55, 0.02)
+    f0 = np.where(ts < 0.8, 160.0, 450.0)
+    voiced = np.ones(ts.size, dtype=bool)
+    f3_mix, f4_mix = estimate_vocal_formants(combo, sr, ts, f0, voiced)
+    assert f3_mix is not None and f3_mix < 2_650.0
+    assert f4_mix is not None and f4_mix < 3_650.0

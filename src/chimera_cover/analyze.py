@@ -437,8 +437,9 @@ def extract_acoustic_controls(
         env_raw = abs_norm
 
     env_smooth = _asymmetric_smooth(env_raw, hop_sec, attack_tau=ENV_ATTACK_TAU_SEC, release_tau=ENV_RELEASE_TAU_SEC)
+    # Apply single-pass envelope smoothing to gated pressure so fast 20–40 ms word bursts retain full drive.
     pressure_curve = ACTIVE_PRESSURE_MIN_CMH2O + ACTIVE_PRESSURE_SPAN_CMH2O * np.power(
-        np.clip(env_smooth, 0.0, 1.0),
+        np.clip(env_raw, 0.0, 1.0),
         PRESSURE_CURVE_GAMMA,
     )
     pressure_target = np.where(rms_dbfs > gate_dbfs, pressure_curve, 0.0)

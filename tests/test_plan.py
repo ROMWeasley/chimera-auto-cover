@@ -21,9 +21,11 @@ from chimera_cover.plan import (
     PlanError,
     build_song_ir,
     compute_voice_lag_sec,
+    configure_fast_consonant_vot,
     estimate_onset_duration_sec,
     extend_phrase_final_end_sec,
     group_words_into_phrases,
+    protect_short_voiceless_coda,
     resolve_voice_body,
     sample_span_midi,
     shift_frame_tracks,
@@ -684,3 +686,103 @@ def test_build_song_ir_handles_identical_clamped_words_without_aliasing() -> Non
     assert p0_notes[1].syl.phrase_end is True
     assert p0_notes[0].syl.onset_share is None
     assert p0_notes[1].syl.onset_share is not None
+
+
+def test_configure_fast_consonant_vot_and_short_coda_protection() -> None:
+    fast_stop = Syllable(
+        text="to",
+        onset=[Segment(ipa="t")],
+        nucleus=Segment(ipa="u̝"),
+        coda=[],
+    )
+    configure_fast_consonant_vot(fast_stop, 0.10)
+    assert fast_stop.onset[0].short_ramp is True
+    assert fast_stop.onset[0].vot == pytest.approx(0.018)
+    lag = compute_voice_lag_sec(fast_stop, 0.10)
+    assert lag == pytest.approx(0.028)
+
+    # /s/ + stop remains unaspirated (no VOT override), and slow syllables are left at default.
+    cluster_stop = Syllable(
+        text="st",
+        onset=[Segment(ipa="s"), Segment(ipa="t")],
+        nucleus=Segment(ipa="ɑ"),
+        coda=[],
+    )
+    configure_fast_consonant_vot(cluster_stop, 0.10)
+    assert cluster_stop.onset[1].vot is None
+    assert cluster_stop.onset[1].short_ramp is None
+
+    slow_stop = Syllable(
+        text="to",
+        onset=[Segment(ipa="t")],
+        nucleus=Segment(ipa="u̝"),
+        coda=[],
+    )
+    configure_fast_consonant_vot(slow_stop, 0.40)
+    assert slow_stop.onset[0].vot is None
+    assert slow_stop.onset[0].short_ramp is None
+
+    # Short voiceless coda (`if` /ɪf/ or `it` /ɪt/) gets capped >= 25 ms so the vowel stays audible.
+    short_coda = Syllable(
+        text="if",
+        onset=[],
+        nucleus=Segment(ipa="ɪ"),
+        coda=[Segment(ipa="f")],
+    )
+    protect_short_voiceless_coda(short_coda, 0.08)
+    assert short_coda.coda[0].dur is not None
+    assert 0.025 <= short_coda.coda[0].dur <= 0.030
+
+
+def test_spiky_short_word_phrase_grouping_and_short_word_render(tmp_path: Path) -> None:
+    analysis = _synthetic_analysis(duration_sec=2.5)
+    # 30 ms spiky words separated by 0.30 s voiced/non-silent gaps must stay in one phrase,
+    # while a 0.55 s gap still splits phrases.
+    words = [
+        _word("to", 0.20, 0.23, line_index=0),
+        _word("it", 0.53, 0.56, line_index=0),
+        _word("if", 0.86, 0.90, line_index=0),
+        _word("of", 1.45, 1.50, line_index=0),
+    ]
+    alignment = LyricsAlignment(
+        source_path="synthetic_vocals.wav",
+        language="en",
+        model_id="wav2vec2-en",
+        duration_sec=2.5,
+        words=words,
+        mean_confidence=0.95,
+    )
+    groups = group_words_into_phrases(words, analysis)
+    assert [[w.text for w in g] for g in groups] == [["to", "it", "if"], ["of"]]
+
+    # Fast phrase with short voiceless-coda words (`it`, `if`, `to`, `of`) renders cleanly without swallowing.
+    fast_align = LyricsAlignment(
+        source_path="synthetic_vocals.wav",
+        language="en",
+        model_id="wav2vec2-en",
+        duration_sec=2.5,
+        words=[
+            _word("to", 0.30, 0.39),
+            _word("it", 0.40, 0.48),
+            _word("if", 0.49, 0.54),
+            _word("of", 1.05, 1.11),
+        ],
+        mean_confidence=0.95,
+    )
+    res = build_song_ir(analysis, fast_align)
+    assert res.phrase_count == 2
+    p0_notes = res.song_ir.phrases[0].notes
+    assert p0_notes[0].syl.onset[0].short_ramp is True
+    assert p0_notes[-1].beats >= 0.11
+
+    from chimera_cover.render import render_song_ir
+
+    out_wav = tmp_path / "fast_short_words.wav"
+    render_song_ir(res.song_ir, out_wav)
+    samples, sr = sf.read(out_wav, dtype="float32")
+    assert sr == 48_000
+    for span in res.song_ir.words:
+        lo = max(0, int(round(span.start_sec * sr)))
+        hi = min(len(samples), int(round(max(span.end_sec, span.start_sec + 0.08) * sr)))
+        rms_db = 20.0 * math.log10(max(float(np.sqrt(np.mean(samples[lo:hi].astype(np.float64) ** 2))), 1e-9))
+        assert rms_db > -28.0
