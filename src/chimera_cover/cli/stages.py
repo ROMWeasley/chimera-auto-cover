@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import argparse
-import sys
 from pathlib import Path
 
-from chimera_cover.align import AlignmentWindow, load_lyrics_file
+from chimera_cover.align import AlignmentWindow, load_alignment_windows, load_lyrics_file
 from chimera_cover.analyze import (
     DEFAULT_CONFIDENCE_THRESHOLD,
     DEFAULT_FMAX_HZ,
@@ -18,6 +17,8 @@ from chimera_cover.analyze import (
     midi_to_note_name,
 )
 from chimera_cover.cli._common import (
+    StageBarSpec,
+    StageProgressController,
     format_stats_summary,
     print_song_ir_summary,
     run_align_step,
@@ -39,7 +40,7 @@ from chimera_cover.plan import (
 )
 from chimera_cover.separate import SeparationResult, resolve_dereverb_model, separate_audio
 from chimera_cover.transcribe import TranscribeError, TranscribeResult, transcribe_vocals
-from chimera_cover.ui import ProgressBar, TerminalUI, format_bytes, format_duration, format_hz, sanitize_text
+from chimera_cover.ui import TerminalUI, format_bytes, format_duration, format_hz, sanitize_text
 
 
 def register_stage_subparsers(
@@ -104,6 +105,12 @@ def register_stage_subparsers(
     align_p.add_argument("--model", default=None, help="Optional registered align model ID (defaults by --lang)")
     align_p.add_argument("--models-dir", type=Path, default=None, help="Override local model cache directory")
     align_p.add_argument("--threads", type=int, default=2, help="PyTorch CPU intra-op threads (1-4)")
+    align_p.add_argument(
+        "--transcript",
+        type=Path,
+        default=None,
+        help="Optional transcript.json path for anchored windowed alignment",
+    )
 
     trans_p = sub.add_parser(
         "transcribe", parents=[common], help="Transcribe EN/DE vocals offline using Whisper"
@@ -200,43 +207,12 @@ def run_separate_step(
     lead_model_id = DEFAULT_LEAD_MODEL if lead_only else None
     effective_dereverb = resolve_dereverb_model(dereverb_req, models_dir=models_dir)
 
-    active_bar: ProgressBar | None = None
-    active_stage: str | None = None
-
-    def _close_bar() -> None:
-        nonlocal active_bar, active_stage
-        if active_bar is not None:
-            active_bar.finish()
-            active_bar = None
-            active_stage = None
-
-    def _on_stage(stage: str, message: str) -> None:
-        nonlocal active_bar, active_stage
-        _close_bar()
-        if stage in ("separate", "lead", "dereverb"):
-            if stage == "separate":
-                label = f"Separating ({model_id})"
-            elif stage == "lead":
-                label = f"Isolating lead ({lead_model_id})"
-            else:
-                label = f"De-reverbing ({effective_dereverb})"
-            active_stage = stage
-            active_bar = ui.progress(
-                label,
-                unit="chunks",
-                format_rate=lambda done, elapsed: f"{elapsed / done:.2f}s/chunk" if done > 0 else "",
-            )
-            active_bar.__enter__()
-        else:
-            ui.step(message)
-
-    def _on_progress(stage: str, done: int, total: int) -> None:
-        if active_bar is not None and active_stage == stage:
-            active_bar.update(float(done), float(total))
-            if total > 0 and done >= total:
-                _close_bar()
-
-    try:
+    stage_bars: dict[str, StageBarSpec] = {
+        "separate": StageBarSpec(f"Separating ({model_id})"),
+        "lead": StageBarSpec(f"Isolating lead ({lead_model_id})"),
+        "dereverb": StageBarSpec(f"De-reverbing ({effective_dereverb})"),
+    }
+    with StageProgressController(ui, stage_bars) as progress:
         res = separate_audio(
             input_wav,
             work_dir,
@@ -246,14 +222,9 @@ def run_separate_step(
             models_dir=models_dir,
             overlap=overlap,
             num_threads=threads,
-            on_stage=_on_stage,
-            on_progress=_on_progress,
+            on_stage=progress.on_stage,
+            on_progress=progress.on_progress,
         )
-        _close_bar()
-    except BaseException:
-        if active_bar is not None:
-            active_bar.__exit__(*sys.exc_info())
-        raise
 
     if ui.quiet:
         if emit_quiet:
@@ -352,34 +323,10 @@ def run_analyze_step(
     vowel: str = "ɑ",
     emit_quiet: bool = True,
 ) -> tuple[VocalAnalysis, Path | None]:
-    active_bar: ProgressBar | None = None
-
-    def _close_bar() -> None:
-        nonlocal active_bar
-        if active_bar is not None:
-            active_bar.finish()
-            active_bar = None
-
-    def _on_stage(stage: str, message: str) -> None:
-        nonlocal active_bar
-        _close_bar()
-        if stage == "f0":
-            active_bar = ui.progress(
-                "Detecting pitch (SwiftF0)",
-                unit="chunks",
-                format_rate=lambda done, elapsed: f"{elapsed / done:.2f}s/chunk" if done > 0 else "",
-            )
-            active_bar.__enter__()
-        else:
-            ui.step(message)
-
-    def _on_progress(stage: str, done: int, total: int) -> None:
-        if stage == "f0" and active_bar is not None:
-            active_bar.update(float(done), float(total))
-            if total > 0 and done >= total:
-                _close_bar()
-
-    try:
+    with StageProgressController(
+        ui,
+        {"f0": StageBarSpec("Detecting pitch (SwiftF0)")},
+    ) as progress:
         analysis, out_json = analyze_vocals(
             input_wav,
             work_dir,
@@ -387,14 +334,9 @@ def run_analyze_step(
             fmax=fmax,
             confidence_threshold=confidence,
             num_threads=threads,
-            on_stage=_on_stage,
-            on_progress=_on_progress,
+            on_stage=progress.on_stage,
+            on_progress=progress.on_progress,
         )
-        _close_bar()
-    except BaseException:
-        if active_bar is not None:
-            active_bar.__exit__(*sys.exc_info())
-        raise
 
     vocalise_path: Path | None = None
     if vocalise_ir is not None:
@@ -489,6 +431,7 @@ def handle_analyze(args: argparse.Namespace, ui: TerminalUI) -> int:
 
 def handle_align(args: argparse.Namespace, ui: TerminalUI) -> int:
     lyrics_text = load_lyrics_file(args.lyrics_file)
+    windows = load_alignment_windows(args.transcript) if args.transcript is not None else None
     run_align_step(
         ui,
         input_wav=args.input_wav,
@@ -498,6 +441,7 @@ def handle_align(args: argparse.Namespace, ui: TerminalUI) -> int:
         model_id=args.model,
         models_dir=args.models_dir,
         threads=args.threads,
+        windows=windows,
     )
     return 0
 
@@ -514,34 +458,15 @@ def run_transcribe_step(
     threads: int,
     emit_quiet: bool = True,
 ) -> TranscribeResult:
-    active_bar: ProgressBar | None = None
-
-    def _close_bar() -> None:
-        nonlocal active_bar
-        if active_bar is not None:
-            active_bar.finish()
-            active_bar = None
-
-    def _on_stage(stage: str, message: str) -> None:
-        nonlocal active_bar
-        _close_bar()
-        if stage == "transcribe" and not message.startswith("No active"):
-            active_bar = ui.progress(
+    with StageProgressController(
+        ui,
+        {
+            "transcribe": StageBarSpec(
                 f"Transcribing vocals ({model_id})",
-                unit="chunks",
-                format_rate=lambda done, elapsed: f"{elapsed / done:.2f}s/chunk" if done > 0 else "",
+                predicate=lambda message: not message.startswith("No active"),
             )
-            active_bar.__enter__()
-        else:
-            ui.step(message)
-
-    def _on_progress(stage: str, done: int, total: int) -> None:
-        if stage == "transcribe" and active_bar is not None:
-            active_bar.update(float(done), float(total))
-            if total > 0 and done >= total:
-                _close_bar()
-
-    try:
+        },
+    ) as progress:
         res = transcribe_vocals(
             input_wav,
             work_dir,
@@ -550,14 +475,9 @@ def run_transcribe_step(
             vad_model=vad_choice,
             models_dir=models_dir,
             num_threads=threads,
-            on_stage=_on_stage,
-            on_progress=_on_progress,
+            on_stage=progress.on_stage,
+            on_progress=progress.on_progress,
         )
-        _close_bar()
-    except BaseException:
-        if active_bar is not None:
-            active_bar.__exit__(*sys.exc_info())
-        raise
 
     tr = res.transcript
     if ui.quiet:

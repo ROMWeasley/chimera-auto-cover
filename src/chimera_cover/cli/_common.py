@@ -5,8 +5,8 @@ from __future__ import annotations
 import argparse
 import math
 import struct
-import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 import soundfile as sf
@@ -205,6 +205,99 @@ def format_realtime_rate(done_sec: float, elapsed: float) -> str:
     return f"{done_sec / elapsed:.1f}x"
 
 
+def format_sec_per_chunk(done: float, elapsed: float) -> str:
+    if done <= 0.0:
+        return ""
+    return f"{elapsed / done:.2f}s/chunk"
+
+
+@dataclass(frozen=True, slots=True)
+class StageBarSpec:
+    """Configuration for opening a stage-bound CLI progress bar."""
+
+    label: str
+    total: float | None = None
+    unit: str = "chunks"
+    format_amount: Callable[[float, float | None], str] | None = None
+    format_rate: Callable[[float, float], str] | None = format_sec_per_chunk
+    predicate: Callable[[str], bool] | None = None
+
+
+class StageProgressController:
+    """Manage a stage-driven ProgressBar lifecycle cleanly across CLI commands."""
+
+    def __init__(
+        self,
+        ui: TerminalUI,
+        stage_bars: Mapping[str, StageBarSpec] | None = None,
+        *,
+        auto_close: bool = True,
+    ) -> None:
+        self.ui = ui
+        self.stage_bars = dict(stage_bars) if stage_bars is not None else {}
+        self.auto_close = auto_close
+        self._active_bar: ProgressBar | None = None
+        self._active_stage: str | None = None
+
+    @property
+    def is_active(self) -> bool:
+        return self._active_bar is not None
+
+    def __enter__(self) -> StageProgressController:
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        bar = self._active_bar
+        if bar is None:
+            return
+        self._active_bar = None
+        self._active_stage = None
+        if exc_type is not None:
+            bar.__exit__(exc_type, exc_val, exc_tb)
+        else:
+            bar.finish()
+
+    def close(self) -> None:
+        bar = self._active_bar
+        if bar is not None:
+            self._active_bar = None
+            self._active_stage = None
+            bar.finish()
+
+    def open_bar(self, stage: str, spec: StageBarSpec) -> None:
+        self.close()
+        bar = self.ui.progress(
+            spec.label,
+            total=spec.total,
+            unit=spec.unit,
+            format_amount=spec.format_amount,
+            format_rate=spec.format_rate,
+        )
+        bar.__enter__()
+        self._active_bar = bar
+        self._active_stage = stage
+
+    def on_stage(self, stage: str, message: str) -> None:
+        self.close()
+        spec = self.stage_bars.get(stage)
+        if spec is not None and (spec.predicate is None or spec.predicate(message)):
+            self.open_bar(stage, spec)
+        else:
+            self.ui.step(message)
+
+    def on_progress(self, stage: str, done: int | float, total: int | float) -> None:
+        if self._active_bar is not None and self._active_stage == stage:
+            self._active_bar.update(float(done), float(total))
+            if self.auto_close and total > 0 and done >= total:
+                self.close()
+
+    def update(self, done: int | float, total: int | float) -> None:
+        if self._active_bar is not None:
+            self._active_bar.update(float(done), float(total))
+            if self.auto_close and total > 0 and done >= total:
+                self.close()
+
+
 def run_align_step(
     ui: TerminalUI,
     *,
@@ -219,34 +312,10 @@ def run_align_step(
     emit_quiet: bool = True,
 ) -> tuple[LyricsAlignment, Path | None]:
     model_label = model_id or DEFAULT_ALIGN_MODELS[language]
-    active_bar: ProgressBar | None = None
-
-    def _close_bar() -> None:
-        nonlocal active_bar
-        if active_bar is not None:
-            active_bar.finish()
-            active_bar = None
-
-    def _on_stage(stage: str, message: str) -> None:
-        nonlocal active_bar
-        _close_bar()
-        if stage == "score":
-            active_bar = ui.progress(
-                f"Scoring CTC emissions ({model_label})",
-                unit="chunks",
-                format_rate=lambda done, elapsed: f"{elapsed / done:.2f}s/chunk" if done > 0 else "",
-            )
-            active_bar.__enter__()
-        else:
-            ui.step(message)
-
-    def _on_progress(stage: str, done: int, total: int) -> None:
-        if stage == "score" and active_bar is not None:
-            active_bar.update(float(done), float(total))
-            if total > 0 and done >= total:
-                _close_bar()
-
-    try:
+    with StageProgressController(
+        ui,
+        {"score": StageBarSpec(f"Scoring CTC emissions ({model_label})")},
+    ) as progress:
         alignment, out_json = align_lyrics(
             input_wav,
             lyrics_text,
@@ -256,14 +325,9 @@ def run_align_step(
             models_dir=models_dir,
             windows=windows,
             num_threads=threads,
-            on_stage=_on_stage,
-            on_progress=_on_progress,
+            on_stage=progress.on_stage,
+            on_progress=progress.on_progress,
         )
-        _close_bar()
-    except BaseException:
-        if active_bar is not None:
-            active_bar.__exit__(*sys.exc_info())
-        raise
 
     if ui.quiet:
         if emit_quiet and out_json is not None:

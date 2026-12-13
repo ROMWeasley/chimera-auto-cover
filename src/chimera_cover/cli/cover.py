@@ -135,6 +135,7 @@ def handle_cover(args: argparse.Namespace, ui: TerminalUI) -> int:
         ingest_res = ingest_media(
             args.input_media,
             work_dir,
+            media_info=info,
             on_progress=lambda done, total: bar.update(done, total),
         )
         bar.finish()
@@ -285,6 +286,7 @@ def handle_cover(args: argparse.Namespace, ui: TerminalUI) -> int:
             video_out=video_out,
             audio_bitrate=args.audio_bitrate,
             duration_sec=info.duration_sec,
+            media_info=info,
             emit_quiet=False,
         )
 

@@ -657,3 +657,28 @@ def test_melisma_splitting_on_sustained_vocalization_and_render(tmp_path: Path) 
     assert sr == 48_000
     assert np.all(np.isfinite(samples))
     assert float(np.sqrt(np.mean(samples.astype(np.float64) ** 2))) > 0.005
+
+
+def test_build_song_ir_handles_identical_clamped_words_without_aliasing() -> None:
+    analysis = _synthetic_analysis(duration_sec=2.0)
+    # Two distinct words whose clamped fields are identical (same text & timestamps).
+    alignment = LyricsAlignment(
+        source_path="synthetic_vocals.wav",
+        language="en",
+        model_id="wav2vec2-en",
+        duration_sec=2.0,
+        words=[
+            _word("go", 0.10, 0.10, line_index=0),
+            _word("go", 0.10, 0.10, line_index=0),
+            _word("now", 1.10, 1.40, line_index=1),
+        ],
+        mean_confidence=0.95,
+    )
+    res = build_song_ir(analysis, alignment)
+    assert res.phrase_count == 2
+    p0_notes = res.song_ir.phrases[0].notes
+    assert len(p0_notes) == 2
+    assert p0_notes[0].syl.phrase_end is False
+    assert p0_notes[1].syl.phrase_end is True
+    assert p0_notes[0].syl.onset_share is None
+    assert p0_notes[1].syl.onset_share is not None

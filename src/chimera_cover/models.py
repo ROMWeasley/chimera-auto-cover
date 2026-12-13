@@ -9,6 +9,8 @@ import os
 import ssl
 import stat
 import tempfile
+import threading
+import time
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
@@ -52,6 +54,10 @@ ALLOWED_DOWNLOAD_HOST_SUFFIXES = frozenset({".cdn.hf.co", ".xethub.hf.co"})
 _FORBIDDEN_PICKLE_EXTS = frozenset({".bin", ".pt", ".pth", ".ckpt", ".pkl", ".pickle"})
 MAX_REDIRECTS = 5
 DOWNLOAD_CHUNK_BYTES = 65_536
+# Guard against coarse filesystem timestamp ticks when caching freshly written files.
+_HASH_CACHE_RACY_WINDOW_NS = 250_000_000
+_HASH_CACHE_LOCK = threading.Lock()
+_HASH_CACHE: dict[Path, tuple[int, int, int, int, int, str]] = {}
 
 
 class ModelError(RuntimeError):
@@ -81,6 +87,7 @@ __all__ = [
     "WhisperAsrParams",
     "_WHISPER_TOKENIZER_SHARED",
     "_hf_bundle_files",
+    "clear_hash_cache",
     "default_models_dir",
     "download_model",
     "get_model_spec",
@@ -257,12 +264,45 @@ def _resolve_model_paths(
     return cache_dir, dest
 
 
+def clear_hash_cache() -> None:
+    """Clear the in-process verified SHA-256 cache."""
+    with _HASH_CACHE_LOCK:
+        _HASH_CACHE.clear()
+
+
+def _verified_file_sha256(
+    target: Path,
+    resolved: Path,
+    st: os.stat_result,
+    *,
+    on_progress: Callable[[int, int], None] | None = None,
+    use_cache: bool = True,
+) -> str:
+    stat_key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    if use_cache:
+        with _HASH_CACHE_LOCK:
+            cached = _HASH_CACHE.get(resolved)
+        if cached is not None and cached[:5] == stat_key:
+            if on_progress is not None:
+                on_progress(0, st.st_size)
+                on_progress(st.st_size, st.st_size)
+            return cached[5]
+
+    digest = sha256_file(target, on_progress=on_progress)
+    if (time.time_ns() - st.st_mtime_ns) >= _HASH_CACHE_RACY_WINDOW_NS:
+        with _HASH_CACHE_LOCK:
+            _HASH_CACHE[resolved] = (*stat_key, digest)
+    return digest
+
+
 def _verify_single_file(
     model_id: str,
     file_spec: ModelFile,
     parent_dir: Path,
     *,
     on_progress: Callable[[int, int], None] | None = None,
+    verify_hashes: bool = True,
+    use_cache: bool = True,
 ) -> Path:
     _validate_manifest_filename(file_spec.filename)
     target = parent_dir / file_spec.filename
@@ -280,7 +320,8 @@ def _verify_single_file(
         raise ModelError(f"refusing symlinked model file: {target}")
     if not stat.S_ISREG(st.st_mode):
         raise ModelError(f"model path is not a regular file: {target}")
-    if target.resolve(strict=True).parent != parent_dir.resolve(strict=True):
+    resolved = target.resolve(strict=True)
+    if resolved.parent != parent_dir.resolve(strict=True):
         raise ModelError(f"model file escaped cache directory: {target}")
     if st.st_size != file_spec.size_bytes:
         raise ModelError(
@@ -288,7 +329,19 @@ def _verify_single_file(
             f"expected {file_spec.size_bytes} bytes, got {st.st_size}"
         )
 
-    digest = sha256_file(target, on_progress=on_progress)
+    if not verify_hashes:
+        if on_progress is not None:
+            on_progress(0, file_spec.size_bytes)
+            on_progress(file_spec.size_bytes, file_spec.size_bytes)
+        return target
+
+    digest = _verified_file_sha256(
+        target,
+        resolved,
+        st,
+        on_progress=on_progress,
+        use_cache=use_cache,
+    )
     if not hmac.compare_digest(digest, file_spec.sha256):
         raise ModelError(
             f"model {model_id!r} ({file_spec.filename}) SHA-256 mismatch at {target}: "
@@ -312,6 +365,7 @@ def model_local_status(
     model_id: str,
     *,
     models_dir: str | Path | None = None,
+    verify_hashes: bool = True,
 ) -> tuple[str, Path]:
     """Return ('missing' | 'installed' | 'corrupt', path) for a registered model."""
     spec = get_model_spec(model_id)
@@ -330,7 +384,7 @@ def model_local_status(
         if not stat.S_ISREG(st.st_mode):
             return "corrupt", dest
         try:
-            _verify_single_file(model_id, spec.iter_files()[0], cache_dir)
+            _verify_single_file(model_id, spec.iter_files()[0], cache_dir, verify_hashes=verify_hashes)
         except ModelError:
             return "corrupt", dest
         return "installed", dest
@@ -346,7 +400,7 @@ def model_local_status(
     try:
         _check_bundle_dir_clean(dest, cache_dir)
         for mf in spec.iter_files():
-            _verify_single_file(model_id, mf, dest)
+            _verify_single_file(model_id, mf, dest, verify_hashes=verify_hashes)
     except ModelError:
         return "corrupt", dest
     return "installed", dest
@@ -357,6 +411,8 @@ def verify_model(
     *,
     models_dir: str | Path | None = None,
     on_progress: Callable[[int, int], None] | None = None,
+    verify_hashes: bool = True,
+    use_cache: bool = True,
 ) -> Path:
     """Verify a locally cached model's file type, byte size, and SHA-256 digest."""
     spec = get_model_spec(model_id)
@@ -368,6 +424,8 @@ def verify_model(
             spec.iter_files()[0],
             cache_dir,
             on_progress=on_progress,
+            verify_hashes=verify_hashes,
+            use_cache=use_cache,
         )
 
     try:
@@ -398,7 +456,14 @@ def verify_model(
                 on_progress(offset + done, total_bytes)
 
             file_cb = _progress
-        _verify_single_file(model_id, mf, dest, on_progress=file_cb)
+        _verify_single_file(
+            model_id,
+            mf,
+            dest,
+            on_progress=file_cb,
+            verify_hashes=verify_hashes,
+            use_cache=use_cache,
+        )
         completed += mf.size_bytes
     return dest
 
@@ -467,6 +532,8 @@ def _download_verified_file(
         os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, dest)
         tmp_path = None
+        with _HASH_CACHE_LOCK:
+            _HASH_CACHE.pop(dest.resolve(strict=False), None)
         return dest
     except ModelError:
         raise

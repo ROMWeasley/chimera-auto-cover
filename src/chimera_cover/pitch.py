@@ -342,6 +342,7 @@ def resample_f0_to_grid(
     raw_rms_dbfs: np.ndarray | None = None,
     noise_gate_dbfs: float | None = None,
     median_frames: int = DEFAULT_MEDIAN_FILTER_FRAMES,
+    cleaned: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Interpolate cleaned SwiftF0 detections onto a uniform control grid in log2-F0 space."""
     n_grid = len(t_grid)
@@ -352,17 +353,29 @@ def resample_f0_to_grid(
             np.zeros(n_grid, dtype=bool),
         )
 
-    cleaned_raw, conf_clamped, raw_voiced = clean_raw_f0_track(
-        raw_ts,
-        raw_pitch,
-        raw_conf,
-        fmin=fmin,
-        fmax=fmax,
-        confidence_threshold=confidence_threshold,
-        raw_rms_dbfs=raw_rms_dbfs,
-        noise_gate_dbfs=noise_gate_dbfs,
-        median_frames=median_frames,
-    )
+    if cleaned is not None:
+        cleaned_raw, conf_clamped, raw_voiced = cleaned
+        if (
+            cleaned_raw.shape != raw_ts.shape
+            or conf_clamped.shape != raw_ts.shape
+            or raw_voiced.shape != raw_ts.shape
+        ):
+            raise ValueError(
+                f"cleaned F0 tuple shapes {(cleaned_raw.shape, conf_clamped.shape, raw_voiced.shape)} "
+                f"do not match raw_ts shape {raw_ts.shape}"
+            )
+    else:
+        cleaned_raw, conf_clamped, raw_voiced = clean_raw_f0_track(
+            raw_ts,
+            raw_pitch,
+            raw_conf,
+            fmin=fmin,
+            fmax=fmax,
+            confidence_threshold=confidence_threshold,
+            raw_rms_dbfs=raw_rms_dbfs,
+            noise_gate_dbfs=noise_gate_dbfs,
+            median_frames=median_frames,
+        )
     conf_grid = np.clip(np.interp(t_grid, raw_ts, conf_clamped, left=0.0, right=0.0), 0.0, 1.0)
     if not np.any(raw_voiced):
         return np.zeros(n_grid, dtype=np.float64), conf_grid, np.zeros(n_grid, dtype=bool)

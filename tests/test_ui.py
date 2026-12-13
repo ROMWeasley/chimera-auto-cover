@@ -16,6 +16,7 @@ import soundfile as sf
 
 from chimera_cover._proc import run_streaming_subprocess
 from chimera_cover.cli import main as cli_main
+from chimera_cover.cli._common import StageBarSpec, StageProgressController
 from chimera_cover.ir import BodyMix, Phrase, Segment, SongIR, SungNote, Syllable, VoiceConfig
 from chimera_cover.models import MODEL_REGISTRY, MdxNetParams, ModelSpec
 from chimera_cover.ui import (
@@ -435,3 +436,54 @@ def test_cli_render_song_and_render_ir_progress(
     assert "Render Output" in cap2.out
     assert "Synthesizing vocals: 100%" in cap2.err
     assert sf.info(out_wav2).samplerate == 48_000
+
+
+def test_stage_progress_controller_and_cli_oserror_handling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    out_buf = io.StringIO()
+    err_buf = io.StringIO()
+    ui = TerminalUI(stdout=out_buf, stderr=err_buf, no_color=True)
+
+    with StageProgressController(
+        ui,
+        {
+            "run": StageBarSpec(
+                "Running stage",
+                predicate=lambda msg: not msg.startswith("Skipping"),
+            )
+        },
+    ) as progress:
+        progress.on_stage("load", "Preparing")
+        progress.on_stage("run", "Skipping empty")
+        assert not progress.is_active
+        progress.on_stage("run", "Running")
+        assert progress.is_active
+        progress.on_progress("run", 1, 2)
+        progress.on_progress("run", 2, 2)
+        assert not progress.is_active
+
+    err_text = err_buf.getvalue()
+    assert "Preparing" in err_text
+    assert "Skipping empty" in err_text
+    assert "Running stage: 100%" in err_text
+
+    # Unfinished bar closes cleanly on exception and writes newline on TTY.
+    tty_err = _FakeTTY()
+    tty_ui = TerminalUI(stdout=io.StringIO(), stderr=tty_err, no_color=True)
+    with pytest.raises(RuntimeError, match="boom"):
+        with StageProgressController(tty_ui, {"work": StageBarSpec("Working")}) as progress:
+            progress.on_stage("work", "Go")
+            progress.on_progress("work", 1, 4)
+            raise RuntimeError("boom")
+    assert tty_err.getvalue().endswith("\n")
+
+    # Top-level CLI main catches PermissionError / OSError cleanly without traceback.
+    import chimera_cover.cli.media as cli_media
+
+    monkeypatch.setattr(cli_media, "probe_media", lambda _p: (_ for _ in ()).throw(PermissionError("denied")))
+    rc = cli_main(["probe", str(tmp_path / "blocked.wav")])
+    assert rc == 1
+    assert "error: denied" in capsys.readouterr().err

@@ -6,6 +6,7 @@ import hashlib
 import io
 import os
 import stat
+import time
 import urllib.request
 from pathlib import Path
 
@@ -23,6 +24,7 @@ from chimera_cover.models import (
     ModelFile,
     ModelSpec,
     _SafeRedirectHandler,
+    clear_hash_cache,
     download_model,
     list_models,
     model_local_status,
@@ -411,3 +413,72 @@ def test_cli_models_list_and_verify(tmp_path: Path, capsys: pytest.CaptureFixtur
     assert "no models installed" in capsys.readouterr().out
 
     assert cli_main(["models", "verify", "uvr-mdx-voc-ft", "--models-dir", str(cache_dir)]) == 1
+
+
+def test_model_hash_memoization_and_cli_list_verify_efficiency(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import chimera_cover.models as models_mod
+
+    clear_hash_cache()
+    payload = b"CACHED_ONNX_WEIGHTS_" * 32
+    spec = ModelSpec(
+        model_id="test-memo",
+        filename="test_memo.onnx",
+        stage="separate",
+        url="https://github.com/TRvlvr/model_repo/releases/download/tag/test_memo.onnx",
+        sha256=hashlib.sha256(payload).hexdigest(),
+        size_bytes=len(payload),
+        attribution="Test",
+        license_note="MIT",
+        usage_caveat="Test",
+        mdx=MdxNetParams(n_fft=512, hop_length=128, dim_f=256, dim_t=16),
+    )
+    monkeypatch.setitem(MODEL_REGISTRY, "test-memo", spec)
+
+    cache_dir = tmp_path / "memo_cache"
+    cache_dir.mkdir()
+    target = cache_dir / "test_memo.onnx"
+    target.write_bytes(payload)
+    # Backdate past the racy-clean timestamp window so memoization engages deterministically.
+    past = time.time() - 10.0
+    os.utime(target, (past, past))
+
+    hash_calls: list[Path] = []
+    orig_sha256 = models_mod.sha256_file
+
+    def _spy_sha256(path: str | Path, *, on_progress=None) -> str:
+        hash_calls.append(Path(path))
+        return orig_sha256(path, on_progress=on_progress)
+
+    monkeypatch.setattr(models_mod, "sha256_file", _spy_sha256)
+
+    # models list uses verify_hashes=False (0 hash calls).
+    assert cli_main(["-q", "models", "list", "--models-dir", str(cache_dir)]) == 0
+    assert len(hash_calls) == 0
+
+    # verify_hashes=False still detects size mismatches.
+    assert model_local_status("test-memo", models_dir=cache_dir, verify_hashes=False)[0] == "installed"
+    assert len(hash_calls) == 0
+
+    # First cryptographic verification hashes once; second verify_model and status hit cache.
+    assert verify_model("test-memo", models_dir=cache_dir) == target.resolve()
+    assert len(hash_calls) == 1
+    assert model_local_status("test-memo", models_dir=cache_dir)[0] == "installed"
+    assert verify_model("test-memo", models_dir=cache_dir) == target.resolve()
+    assert len(hash_calls) == 1
+
+    # Explicit CLI `models verify` bypasses cache once per installed model (not twice).
+    assert cli_main(["-q", "models", "verify", "--models-dir", str(cache_dir)]) == 0
+    assert len(hash_calls) == 2
+
+    # Tampering with updated mtime invalidates the cache and triggers a fresh hash failure.
+    tampered = bytearray(payload)
+    tampered[0] ^= 0xFF
+    target.write_bytes(bytes(tampered))
+    future = time.time() - 5.0
+    os.utime(target, (future, future))
+    assert model_local_status("test-memo", models_dir=cache_dir)[0] == "corrupt"
+    assert len(hash_calls) == 3
+    clear_hash_cache()

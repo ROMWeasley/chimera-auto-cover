@@ -151,3 +151,31 @@ def test_cli_ingest(tmp_path: Path) -> None:
     assert cli_main(["ingest", str(src), str(work)]) == 0
     assert (work / "audio_48k.wav").is_file()
     assert (work / "media_info.json").is_file()
+
+
+def test_ingest_and_remux_reuse_media_info_without_reprobing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import chimera_cover.ingest as ingest_mod
+
+    mp4_in = _make_synthetic_mp4(tmp_path / "reuse.mp4", with_audio=True, duration_sec=0.6)
+    other_wav = _make_sine_wav(tmp_path / "other.wav", duration_sec=0.5)
+    info = probe_media(mp4_in)
+
+    def _fail_probe(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("probe_media should not be called when media_info is provided")
+
+    monkeypatch.setattr(ingest_mod, "probe_media", _fail_probe)
+
+    res = ingest_media(mp4_in, tmp_path / "work_reuse", media_info=info)
+    assert res.audio_wav_path.is_file()
+
+    out_mp4 = remux_audio_into_video(mp4_in, res.audio_wav_path, tmp_path / "remuxed.mp4", media_info=info)
+    assert out_mp4.is_file()
+
+    with pytest.raises(IngestError, match="does not match"):
+        ingest_media(other_wav, tmp_path / "work_mismatch", media_info=info)
+
+    with pytest.raises(IngestError, match="exceeds limit"):
+        ingest_media(mp4_in, tmp_path / "work_dur", media_info=info, max_duration_sec=0.2)

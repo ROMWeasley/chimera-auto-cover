@@ -645,7 +645,7 @@ def build_song_ir(
         used_lexicon = g2p.has_lexicon
 
     clamped_words: list[AlignedWord] = []
-    syllables_by_word_id: dict[int, list[Syllable]] = {}
+    clamped_syllables: list[list[Syllable]] = []
     for word in alignment.words:
         if word.start_sec >= analysis.duration_sec:
             continue
@@ -663,7 +663,7 @@ def build_song_ir(
             line_index=word.line_index,
         )
         clamped_words.append(clamped)
-        syllables_by_word_id[id(clamped)] = syls
+        clamped_syllables.append(syls)
 
     phrase_groups = group_words_into_phrases(
         clamped_words,
@@ -671,14 +671,21 @@ def build_song_ir(
         phrase_gap_sec=cfg.phrase_gap_sec,
         line_break_gap_sec=cfg.line_break_gap_sec,
     )
+    grouped_word_syllables: list[list[tuple[AlignedWord, list[Syllable]]]] = []
+    word_offset = 0
+    for group in phrase_groups:
+        n_group = len(group)
+        grouped_word_syllables.append(
+            list(zip(group, clamped_syllables[word_offset : word_offset + n_group], strict=True))
+        )
+        word_offset += n_group
 
     phrases: list[Phrase] = []
     word_spans: list[WordSpan] = []
     total_syllables = 0
     prev_phrase_end = 0.0
 
-    for g_idx, group in enumerate(phrase_groups):
-        word_syllables = [(word, syllables_by_word_id[id(word)]) for word in group]
+    for g_idx, word_syllables in enumerate(grouped_word_syllables):
         if not word_syllables:
             continue
 
@@ -690,9 +697,9 @@ def build_song_ir(
         cursor = t0_sec
         notes: list[SungNote] = []
 
-        if g_idx + 1 < len(phrase_groups):
-            next_first_word = phrase_groups[g_idx + 1][0]
-            next_first_syl = syllables_by_word_id[id(next_first_word)][0]
+        if g_idx + 1 < len(grouped_word_syllables):
+            next_first_word, next_first_syls = grouped_word_syllables[g_idx + 1][0]
+            next_first_syl = next_first_syls[0]
             next_acoustic_start = next_first_word.start_sec
             tail_clearance = max(
                 PHRASE_TAIL_CLEARANCE_SEC,

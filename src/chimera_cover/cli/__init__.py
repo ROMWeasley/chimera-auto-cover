@@ -93,7 +93,7 @@ def main(argv: list[str] | None = None) -> int:
         RenderError,
         MixError,
         ValueError,
-        FileNotFoundError,
+        OSError,
     ) as exc:
         print(f"error: {sanitize_text(exc)}", file=sys.stderr)
         return 1

@@ -24,6 +24,7 @@ from chimera_cover.align import (
     ctc_forced_align_windowed,
     diagnose_alignment,
     load_alignment,
+    load_alignment_windows,
     load_lyrics_file,
     prepare_lyric_targets,
     save_alignment,
@@ -564,3 +565,56 @@ def test_diagnose_alignment_and_json_roundtrip(tmp_path: Path) -> None:
     assert loaded.diagnostics.active_frame_coverage == pytest.approx(diag.active_frame_coverage, abs=1e-4)
     assert loaded.diagnostics.windowed == diag.windowed
     assert loaded.diagnostics.warnings == diag.warnings
+
+
+def test_load_alignment_windows_and_cli_transcript_flag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache_dir = tmp_path / "models"
+    _create_synthetic_wav2vec2_bundle(cache_dir, monkeypatch, model_id="synth-win", bundle_name="synth-win")
+
+    sr = 48_000
+    t = np.arange(sr, dtype=np.float32) / sr
+    wav_path = tmp_path / "vocals.wav"
+    sf.write(wav_path, 0.2 * np.sin(2.0 * np.pi * 220.0 * t), sr, subtype="FLOAT")
+
+    lyrics_path = tmp_path / "lyrics.txt"
+    lyrics_path.write_text("Hello world\n", encoding="utf-8")
+
+    transcript_path = tmp_path / "transcript.json"
+    transcript_path.write_text(
+        json.dumps({"segments": [{"text": "Hello world", "start_sec": 0.1, "end_sec": 0.9}]}),
+        encoding="utf-8",
+    )
+    windows = load_alignment_windows(transcript_path)
+    assert len(windows) == 1
+    assert windows[0].text == "Hello world"
+
+    bad_transcript = tmp_path / "bad_transcript.json"
+    bad_transcript.write_text(json.dumps({"segments": [{"text": "missing times"}]}), encoding="utf-8")
+    with pytest.raises(AlignmentError, match="invalid transcript segment"):
+        load_alignment_windows(bad_transcript)
+
+    work_dir = tmp_path / "cli_win"
+    rc = cli_main(
+        [
+            "-q",
+            "align",
+            str(wav_path),
+            str(lyrics_path),
+            str(work_dir),
+            "--model",
+            "synth-win",
+            "--models-dir",
+            str(cache_dir),
+            "--threads",
+            "1",
+            "--transcript",
+            str(transcript_path),
+        ]
+    )
+    assert rc == 0
+    loaded = load_alignment(work_dir / "alignment.json")
+    assert loaded.diagnostics is not None and loaded.diagnostics.windowed is True
+    assert [w.text for w in loaded.words] == ["Hello", "world"]

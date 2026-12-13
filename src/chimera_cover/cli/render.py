@@ -4,22 +4,23 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 import time
 from pathlib import Path
 
 from chimera_cover.cli._common import (
+    StageBarSpec,
+    StageProgressController,
     format_realtime_rate,
     format_sec_pair,
     format_stats_summary,
     print_render_output,
     print_song_ir_summary,
 )
-from chimera_cover.ingest import probe_media, remux_audio_into_video
+from chimera_cover.ingest import MediaInfo, probe_media, remux_audio_into_video
 from chimera_cover.ir import DEFAULT_SAMPLE_RATE, load_song_ir
 from chimera_cover.mix import MixConfig, MixResult, mix_cover
 from chimera_cover.render import render_request_file, render_song_ir
-from chimera_cover.ui import ProgressBar, TerminalUI, format_bytes, format_db, format_duration, sanitize_text
+from chimera_cover.ui import TerminalUI, format_bytes, format_db, format_duration, sanitize_text
 
 
 def add_mix_options(parser: argparse.ArgumentParser) -> None:
@@ -198,24 +199,13 @@ def run_mix_step(
     config: MixConfig,
     emit_quiet: bool = True,
 ) -> MixResult:
-    active_bar: ProgressBar | None = None
+    mix_bar = StageBarSpec("Mixing cover audio", total=5.0, unit="steps", format_rate=None)
+    with StageProgressController(ui) as progress:
+        def _on_stage(_stage: str, message: str) -> None:
+            if not progress.is_active:
+                progress.open_bar("mix", mix_bar)
+            ui.step(message)
 
-    def _on_stage(stage: str, message: str) -> None:
-        nonlocal active_bar
-        if active_bar is None:
-            active_bar = ui.progress("Mixing cover audio", total=5.0, unit="steps")
-            active_bar.__enter__()
-        ui.step(message)
-
-    def _on_progress(done: int, total: int) -> None:
-        nonlocal active_bar
-        if active_bar is not None:
-            active_bar.update(float(done), float(total))
-            if total > 0 and done >= total:
-                active_bar.finish()
-                active_bar = None
-
-    try:
         res = mix_cover(
             vocal_wav,
             out_wav,
@@ -223,14 +213,8 @@ def run_mix_step(
             reference_vocal_path=reference_vocals_wav,
             config=config,
             on_stage=_on_stage,
-            on_progress=_on_progress,
+            on_progress=progress.update,
         )
-        if active_bar is not None:
-            active_bar.finish()
-    except BaseException:
-        if active_bar is not None:
-            active_bar.__exit__(*sys.exc_info())
-        raise
 
     if ui.quiet:
         if emit_quiet:
@@ -258,12 +242,13 @@ def run_remux_step(
     video_out: Path,
     audio_bitrate: str,
     duration_sec: float | None = None,
+    media_info: MediaInfo | None = None,
     emit_quiet: bool = True,
 ) -> Path:
-    total = duration_sec
+    total = duration_sec if duration_sec is not None else (media_info.duration_sec if media_info is not None else None)
     if total is None:
-        info = probe_media(source_video)
-        total = info.duration_sec
+        media_info = probe_media(source_video)
+        total = media_info.duration_sec
 
     t0 = time.monotonic()
     with ui.progress(
@@ -277,6 +262,7 @@ def run_remux_step(
             audio_wav,
             video_out,
             audio_bitrate=audio_bitrate,
+            media_info=media_info,
             on_progress=lambda done, tot: bar.update(done, tot),
         )
         bar.finish()

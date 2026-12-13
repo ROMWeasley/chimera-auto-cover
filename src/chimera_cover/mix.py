@@ -15,9 +15,9 @@ import scipy.ndimage
 import scipy.signal
 import soundfile as sf
 
-from chimera_cover.ingest import IngestError, _validate_input_file
-from chimera_cover.ir import DEFAULT_SAMPLE_RATE, MAX_DURATION_SEC, MAX_SAMPLE_RATE, MIN_SAMPLE_RATE
-from chimera_cover.separate import AudioStats, compute_audio_stats, resample_stereo
+from chimera_cover._audio import inspect_wav_file, read_wav_frames, resample_mono, resample_stereo
+from chimera_cover.ir import DEFAULT_SAMPLE_RATE, MAX_DURATION_SEC
+from chimera_cover.separate import AudioStats, compute_audio_stats
 
 __all__ = [
     "MixError",
@@ -610,42 +610,24 @@ def _read_and_prepare_audio(
     max_duration_sec: float,
 ) -> tuple[np.ndarray, int]:
     """Validate, inspect header, load, and resample an audio file to (N, C) float32."""
-    try:
-        resolved = _validate_input_file(path)
-    except IngestError as exc:
-        raise MixError(f"{label}: {exc}") from exc
-
-    try:
-        info = sf.info(str(resolved))
-    except Exception as exc:
-        raise MixError(f"{label}: failed to read audio header for {resolved}: {exc}") from exc
-
-    if not (MIN_SAMPLE_RATE <= info.samplerate <= MAX_SAMPLE_RATE):
-        raise MixError(
-            f"{label}: sample rate {info.samplerate} Hz outside supported range "
-            f"{MIN_SAMPLE_RATE}..{MAX_SAMPLE_RATE}"
-        )
-    if info.frames <= 0:
-        raise MixError(f"{label}: audio file contains zero frames: {resolved}")
-    duration_sec = info.frames / float(info.samplerate)
-    if duration_sec > max_duration_sec:
-        raise MixError(
-            f"{label}: duration {duration_sec:.2f}s exceeds limit {max_duration_sec:.2f}s"
-        )
-    if info.channels not in (1, 2):
-        raise MixError(f"{label}: expected mono or stereo audio, got {info.channels} channels")
-
-    data, sr = sf.read(str(resolved), dtype="float32", always_2d=True)
-    if not np.all(np.isfinite(data)):
-        raise MixError(f"{label}: audio contains non-finite (NaN/Inf) samples")
-
+    meta = inspect_wav_file(
+        path,
+        max_duration_sec=max_duration_sec,
+        error_cls=MixError,
+        label=label,
+    )
+    data, sr = read_wav_frames(meta.path, error_cls=MixError, label=label)
     if sr != target_sr:
-        stereo_2n = data.T if data.shape[1] == 2 else np.vstack([data[:, 0], data[:, 0]])
-        resampled_2n = resample_stereo(stereo_2n, sr, target_sr)
-        out = resampled_2n[:, : data.shape[0] * target_sr // sr + 8].T
         if data.shape[1] == 1:
-            return out[:, :1], target_sr
-        return out, target_sr
+            resampled_mono = resample_mono(data.reshape(-1), sr, target_sr, error_cls=MixError)
+            return resampled_mono[:, None], target_sr
+        resampled_2n = resample_stereo(
+            np.ascontiguousarray(data.T, dtype=np.float32),
+            sr,
+            target_sr,
+            error_cls=MixError,
+        )
+        return np.ascontiguousarray(resampled_2n.T, dtype=np.float32), target_sr
     return data, sr
 
 

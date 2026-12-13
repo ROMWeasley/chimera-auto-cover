@@ -14,8 +14,12 @@ import onnxruntime as ort
 import scipy.signal
 import soundfile as sf
 
-from chimera_cover.ingest import IngestError, _validate_input_file
-from chimera_cover.ir import MAX_DURATION_SEC, MAX_SAMPLE_RATE, MIN_SAMPLE_RATE
+from chimera_cover._audio import (
+    inspect_wav_file,
+    read_wav_stereo_2n,
+    resample_stereo as _resample_stereo,
+)
+from chimera_cover.ir import MAX_DURATION_SEC
 from chimera_cover.models import (
     DEFAULT_DEREVERB_MODEL,
     DEFAULT_LEAD_MODEL,
@@ -217,28 +221,13 @@ def resample_stereo(
     target_len: int | None = None,
 ) -> np.ndarray:
     """Polyphase-resample (2, N) audio between sample rates with optional exact length matching."""
-    if audio.ndim != 2 or audio.shape[0] != 2:
-        raise SeparationError(f"expected (2, N) stereo array, got shape {audio.shape}")
-    if src_sr <= 0 or dst_sr <= 0:
-        raise ValueError(f"sample rates must be positive, got {src_sr} -> {dst_sr}")
-
-    if src_sr == dst_sr:
-        out = audio.astype(np.float32, copy=False)
-    else:
-        g = math.gcd(src_sr, dst_sr)
-        up = dst_sr // g
-        down = src_sr // g
-        out = scipy.signal.resample_poly(audio, up, down, axis=-1).astype(np.float32, copy=False)
-
-    if target_len is not None:
-        if target_len <= 0:
-            raise ValueError(f"target_len must be positive, got {target_len}")
-        if out.shape[1] > target_len:
-            out = out[:, :target_len]
-        elif out.shape[1] < target_len:
-            pad_width = target_len - out.shape[1]
-            out = np.pad(out, ((0, 0), (0, pad_width)), mode="constant")
-    return np.ascontiguousarray(out, dtype=np.float32)
+    return _resample_stereo(
+        audio,
+        src_sr,
+        dst_sr,
+        target_len=target_len,
+        error_cls=SeparationError,
+    )
 
 
 def _create_ort_session(model_path: Path, *, num_threads: int = 2) -> ort.InferenceSession:
@@ -386,19 +375,6 @@ def run_mdx_onnx(
     return np.ascontiguousarray(out, dtype=np.float32)
 
 
-def _to_stereo_2n(data: np.ndarray) -> np.ndarray:
-    if data.ndim != 2 or data.shape[0] == 0:
-        raise SeparationError(f"expected non-empty audio frames, got shape {data.shape}")
-    if data.shape[1] == 1:
-        mono = data[:, 0]
-        return np.ascontiguousarray(np.vstack([mono, mono]), dtype=np.float32)
-    if data.shape[1] == 2:
-        return np.ascontiguousarray(data.T, dtype=np.float32)
-    raise SeparationError(
-        f"expected mono or stereo WAV, got {data.shape[1]} channels; run chimera-cover ingest first"
-    )
-
-
 def resolve_dereverb_model(
     dereverb_model_id: str | None,
     *,
@@ -495,31 +471,8 @@ def separate_audio(
         if on_stage is not None:
             on_stage(stage, message)
 
-    try:
-        resolved = _validate_input_file(audio_path)
-    except IngestError as exc:
-        raise SeparationError(str(exc)) from exc
-
-    try:
-        info = sf.info(str(resolved))
-    except Exception as exc:
-        raise SeparationError(f"failed to read audio header for {resolved}: {exc}") from exc
-
-    if not (MIN_SAMPLE_RATE <= info.samplerate <= MAX_SAMPLE_RATE):
-        raise SeparationError(
-            f"sample rate {info.samplerate} Hz outside supported range {MIN_SAMPLE_RATE}..{MAX_SAMPLE_RATE}"
-        )
-    if info.frames <= 0:
-        raise SeparationError(f"input audio contains zero frames: {resolved}")
-    duration_sec = info.frames / info.samplerate
-    if duration_sec > max_duration_sec:
-        raise SeparationError(
-            f"audio duration {duration_sec:.2f}s exceeds limit of {max_duration_sec:.2f}s"
-        )
-    if info.channels not in (1, 2):
-        raise SeparationError(
-            f"expected mono or stereo WAV, got {info.channels} channels; run chimera-cover ingest first"
-        )
+    meta = inspect_wav_file(audio_path, max_duration_sec=max_duration_sec, error_cls=SeparationError)
+    resolved = meta.path
 
     _emit_stage("load", "Loading audio and verifying ONNX model(s)")
     spec = get_model_spec(model_id)
@@ -548,11 +501,7 @@ def separate_audio(
             )
         dereverb_path = verify_model(resolved_dereverb_id, models_dir=models_dir)
 
-    raw_audio, orig_sr = sf.read(str(resolved), dtype="float32", always_2d=True)
-    orig_stereo = _to_stereo_2n(raw_audio)
-    del raw_audio
-    if not np.all(np.isfinite(orig_stereo)):
-        raise SeparationError("input audio contains non-finite (NaN/Inf) samples")
+    orig_stereo, orig_sr = read_wav_stereo_2n(resolved, error_cls=SeparationError)
     orig_n = orig_stereo.shape[1]
     input_file_size: int | None = None
     try:

@@ -12,7 +12,6 @@ from typing import Any
 
 import numpy as np
 import scipy.signal
-import soundfile as sf
 from swift_f0 import (
     FMAX as SWIFT_F0_MAX,
     FMIN as SWIFT_F0_MIN,
@@ -24,7 +23,11 @@ from swift_f0 import (
     segment_notes,
 )
 
-from chimera_cover.ingest import IngestError, _validate_input_file
+from chimera_cover._audio import (
+    inspect_wav_file,
+    read_wav_mono,
+    resample_mono as _resample_mono,
+)
 from chimera_cover.ir import (
     DEFAULT_FRAME_HOP,
     DEFAULT_SAMPLE_RATE,
@@ -284,15 +287,7 @@ def load_vocal_analysis(path: str | Path) -> VocalAnalysis:
 
 def resample_mono(mono: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
     """Polyphase-resample 1-D float32 audio between sample rates."""
-    if mono.ndim != 1 or mono.size == 0:
-        raise AnalysisError(f"expected non-empty 1-D mono array, got shape {mono.shape}")
-    if src_sr <= 0 or dst_sr <= 0:
-        raise ValueError(f"sample rates must be positive, got {src_sr} -> {dst_sr}")
-    if src_sr == dst_sr:
-        return np.ascontiguousarray(mono, dtype=np.float32)
-    g = math.gcd(src_sr, dst_sr)
-    out = scipy.signal.resample_poly(mono, dst_sr // g, src_sr // g)
-    return np.ascontiguousarray(out, dtype=np.float32)
+    return _resample_mono(mono, src_sr, dst_sr, error_cls=AnalysisError)
 
 
 def detect_f0_streamed(
@@ -586,40 +581,12 @@ def analyze_vocals(
         if on_stage is not None:
             on_stage(stage, msg)
 
-    try:
-        resolved = _validate_input_file(audio_path)
-    except IngestError as exc:
-        raise AnalysisError(str(exc)) from exc
+    meta = inspect_wav_file(audio_path, max_duration_sec=max_duration_sec, error_cls=AnalysisError)
+    resolved = meta.path
+    duration_sec = meta.duration_sec
 
-    try:
-        info = sf.info(str(resolved))
-    except Exception as exc:
-        raise AnalysisError(f"failed to read audio header for {resolved}: {exc}") from exc
-
-    if not (MIN_SAMPLE_RATE <= info.samplerate <= MAX_SAMPLE_RATE):
-        raise AnalysisError(
-            f"sample rate {info.samplerate} Hz outside supported range {MIN_SAMPLE_RATE}..{MAX_SAMPLE_RATE}"
-        )
-    if info.frames <= 0:
-        raise AnalysisError(f"input audio contains zero frames: {resolved}")
-    duration_sec = info.frames / info.samplerate
-    if duration_sec > max_duration_sec:
-        raise AnalysisError(
-            f"audio duration {duration_sec:.2f}s exceeds limit of {max_duration_sec:.2f}s"
-        )
-    if info.channels not in (1, 2):
-        raise AnalysisError(
-            f"expected mono or stereo WAV, got {info.channels} channels; run chimera-cover ingest first"
-        )
-
-    _emit_stage("load", f"Loading audio ({duration_sec:.1f}s @ {info.samplerate} Hz)")
-    raw, orig_sr = sf.read(str(resolved), dtype="float32", always_2d=True)
-    if raw.ndim != 2 or raw.shape[0] == 0 or raw.shape[1] not in (1, 2):
-        raise AnalysisError(f"unexpected audio array shape: {raw.shape}")
-    if not np.all(np.isfinite(raw)):
-        raise AnalysisError("input audio contains non-finite (NaN/Inf) samples")
-    mono = raw[:, 0] if raw.shape[1] == 1 else np.mean(raw, axis=1, dtype=np.float32)
-    del raw
+    _emit_stage("load", f"Loading audio ({duration_sec:.1f}s @ {meta.sample_rate} Hz)")
+    mono, orig_sr = read_wav_mono(resolved, error_cls=AnalysisError)
 
     mono_16k = resample_mono(mono, orig_sr, SWIFT_F0_SR)
 
@@ -641,7 +608,7 @@ def analyze_vocals(
 
     raw_rms_dbfs = compute_frame_rms_dbfs(mono, orig_sr, pitch_res.timestamps)
     noise_gate_dbfs = estimate_noise_gate_dbfs(raw_rms_dbfs)
-    cleaned_raw_pitch, gated_raw_conf, _ = clean_raw_f0_track(
+    cleaned_raw_pitch, gated_raw_conf, raw_voiced = clean_raw_f0_track(
         pitch_res.timestamps,
         pitch_res.pitch_hz,
         pitch_res.confidence,
@@ -660,8 +627,7 @@ def analyze_vocals(
         fmin=float(fmin),
         fmax=float(fmax),
         confidence_threshold=float(confidence_threshold),
-        raw_rms_dbfs=raw_rms_dbfs,
-        noise_gate_dbfs=noise_gate_dbfs,
+        cleaned=(cleaned_raw_pitch, gated_raw_conf, raw_voiced),
     )
 
     rms_dbfs, pressure_cmh2o, tension, brightness, breathiness = extract_acoustic_controls(

@@ -13,8 +13,8 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import soundfile as sf
 
+from chimera_cover._audio import inspect_wav_file, read_wav_mono, resample_mono
 from chimera_cover.align_text import (
     ACTIVE_FRAME_MIN_DBFS,
     ACTIVE_FRAME_REL_DB,
@@ -33,7 +33,6 @@ from chimera_cover.align_text import (
     diagnose_alignment,
     prepare_lyric_targets,
 )
-from chimera_cover.analyze import resample_mono
 from chimera_cover.ingest import IngestError, _validate_input_file
 from chimera_cover.ir import (
     MAX_DURATION_SEC,
@@ -273,12 +272,15 @@ def load_alignment_windows(transcript_path: str | Path) -> list[AlignmentWindow]
     for idx, item in enumerate(data["segments"]):
         if not isinstance(item, dict):
             raise AlignmentError(f"transcript segment {idx} must be an object")
-        win = AlignmentWindow(
-            text=str(item.get("text", "")),
-            start_sec=float(item["start_sec"]),
-            end_sec=float(item["end_sec"]),
-        )
-        win.validate(f"windows[{idx}]")
+        try:
+            win = AlignmentWindow(
+                text=str(item.get("text", "")),
+                start_sec=float(item["start_sec"]),
+                end_sec=float(item["end_sec"]),
+            )
+            win.validate(f"windows[{idx}]")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise AlignmentError(f"invalid transcript segment {idx} in {resolved}: {exc}") from exc
         windows.append(win)
     return windows
 
@@ -731,31 +733,9 @@ def align_lyrics(
     if spec.stage != "align" or spec.ctc is None:
         raise AlignmentError(f"model {chosen_model_id!r} has stage {spec.stage!r}, expected 'align'")
 
-    try:
-        resolved = _validate_input_file(audio_path)
-    except IngestError as exc:
-        raise AlignmentError(str(exc)) from exc
-
-    try:
-        info = sf.info(str(resolved))
-    except Exception as exc:
-        raise AlignmentError(f"failed to read audio header for {resolved}: {exc}") from exc
-
-    if not (MIN_SAMPLE_RATE <= info.samplerate <= MAX_SAMPLE_RATE):
-        raise AlignmentError(
-            f"sample rate {info.samplerate} Hz outside supported range {MIN_SAMPLE_RATE}..{MAX_SAMPLE_RATE}"
-        )
-    if info.frames <= 0:
-        raise AlignmentError(f"input audio contains zero frames: {resolved}")
-    duration_sec = info.frames / info.samplerate
-    if duration_sec > max_duration_sec:
-        raise AlignmentError(
-            f"audio duration {duration_sec:.2f}s exceeds limit of {max_duration_sec:.2f}s"
-        )
-    if info.channels not in (1, 2):
-        raise AlignmentError(
-            f"expected mono or stereo WAV, got {info.channels} channels; run chimera-cover ingest first"
-        )
+    meta = inspect_wav_file(audio_path, max_duration_sec=max_duration_sec, error_cls=AlignmentError)
+    resolved = meta.path
+    duration_sec = meta.duration_sec
 
     _emit_stage("load", f"Verifying SafeTensors bundle ({chosen_model_id}) and loading audio")
     try:
@@ -785,15 +765,9 @@ def align_lyrics(
         targets = prepare_lyric_targets(lyrics_text, vocab, language=lang)
         total_words = len(targets)
 
-    raw, orig_sr = sf.read(str(resolved), dtype="float32", always_2d=True)
-    if raw.ndim != 2 or raw.shape[0] == 0 or raw.shape[1] not in (1, 2):
-        raise AlignmentError(f"unexpected audio array shape: {raw.shape}")
-    if not np.all(np.isfinite(raw)):
-        raise AlignmentError("input audio contains non-finite (NaN/Inf) samples")
-    mono = raw[:, 0] if raw.shape[1] == 1 else np.mean(raw, axis=1, dtype=np.float32)
-    del raw
+    mono, orig_sr = read_wav_mono(resolved, error_cls=AlignmentError)
 
-    mono_model = resample_mono(mono, orig_sr, model_sr)
+    mono_model = resample_mono(mono, orig_sr, model_sr, error_cls=AlignmentError)
     del mono
 
     _emit_stage("score", f"Scoring CTC emissions ({chosen_model_id}, {num_threads} threads)")

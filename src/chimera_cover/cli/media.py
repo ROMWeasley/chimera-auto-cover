@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import argparse
-import sys
 import time
 from pathlib import Path
 
 from chimera_cover.cli._common import (
+    StageBarSpec,
+    StageProgressController,
     channel_label,
     format_audio_stream,
     format_bytes_pair,
@@ -27,7 +28,7 @@ from chimera_cover.models import (
     model_local_status,
     verify_model,
 )
-from chimera_cover.ui import ProgressBar, TerminalUI, format_bytes, format_duration, format_hz, sanitize_text
+from chimera_cover.ui import TerminalUI, format_bytes, format_duration, format_hz, sanitize_text
 
 
 def register_media_subparsers(sub: argparse._SubParsersAction[argparse.ArgumentParser], common: argparse.ArgumentParser) -> None:
@@ -93,6 +94,7 @@ def handle_ingest(args: argparse.Namespace, ui: TerminalUI) -> int:
             args.work_dir,
             sample_rate=args.sample_rate,
             channels=args.channels,
+            media_info=info,
             on_progress=lambda done, total: bar.update(done, total),
         )
         bar.finish()
@@ -125,7 +127,11 @@ def handle_models(args: argparse.Namespace, ui: TerminalUI) -> int:
             ui.section("Registered Models")
             ui.kv("Cache dir", str(cache_dir), label_width=13)
         for spec in list_models():
-            status, path = model_local_status(spec.model_id, models_dir=args.models_dir)
+            status, path = model_local_status(
+                spec.model_id,
+                models_dir=args.models_dir,
+                verify_hashes=False,
+            )
             total_bytes = spec.total_size_bytes
             if ui.quiet:
                 print(
@@ -229,43 +235,31 @@ def handle_models(args: argparse.Namespace, ui: TerminalUI) -> int:
             )
 
         t0 = time.monotonic()
-        active_bar: ProgressBar | None = None
+        with StageProgressController(ui, auto_close=False) as progress:
+            def _on_status(status: str) -> None:
+                label = (
+                    f"Verifying cached {spec.model_id}"
+                    if status == "verifying_cached"
+                    else f"Downloading {spec.model_id}"
+                )
+                progress.open_bar(
+                    status,
+                    StageBarSpec(
+                        label,
+                        total=float(total_bytes),
+                        unit="",
+                        format_amount=format_bytes_pair,
+                        format_rate=format_bytes_rate,
+                    ),
+                )
 
-        def _on_status(status: str) -> None:
-            nonlocal active_bar
-            if active_bar is not None:
-                active_bar.finish()
-            label = (
-                f"Verifying cached {spec.model_id}"
-                if status == "verifying_cached"
-                else f"Downloading {spec.model_id}"
-            )
-            active_bar = ui.progress(
-                label,
-                total=float(total_bytes),
-                format_amount=format_bytes_pair,
-                format_rate=format_bytes_rate,
-            )
-            active_bar.__enter__()
-
-        def _on_progress(done: int, total: int) -> None:
-            if active_bar is not None:
-                active_bar.update(float(done), float(total))
-
-        try:
             dest = download_model(
                 args.model_id,
                 models_dir=args.models_dir,
                 force=args.force,
                 on_status=_on_status,
-                on_progress=_on_progress,
+                on_progress=progress.update,
             )
-            if active_bar is not None:
-                active_bar.finish()
-        except BaseException:
-            if active_bar is not None:
-                active_bar.__exit__(*sys.exc_info())
-            raise
 
         elapsed = time.monotonic() - t0
         if ui.quiet:
@@ -293,6 +287,7 @@ def handle_models(args: argparse.Namespace, ui: TerminalUI) -> int:
                     model_id,
                     models_dir=args.models_dir,
                     on_progress=lambda done, total: bar.update(float(done), float(total)),
+                    use_cache=False,
                 )
                 bar.finish()
                 return dest
@@ -309,7 +304,11 @@ def handle_models(args: argparse.Namespace, ui: TerminalUI) -> int:
 
         verified_any = False
         for spec in list_models():
-            status, _ = model_local_status(spec.model_id, models_dir=args.models_dir)
+            status, _ = model_local_status(
+                spec.model_id,
+                models_dir=args.models_dir,
+                verify_hashes=False,
+            )
             if status != "missing":
                 dest = _verify_with_bar(spec.model_id)
                 print(

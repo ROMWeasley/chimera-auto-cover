@@ -346,6 +346,37 @@ def _run_ffmpeg(
         raise IngestError(f"{error_prefix} failed: {detail}")
 
 
+def _resolve_media_info(
+    input_path: str | Path,
+    *,
+    media_info: MediaInfo | None,
+    max_duration_sec: float = MAX_DURATION_SEC,
+) -> tuple[MediaInfo, Path]:
+    if isinstance(max_duration_sec, bool) or not math.isfinite(max_duration_sec) or max_duration_sec <= 0.0:
+        raise ValueError(f"max_duration_sec must be positive and finite, got {max_duration_sec!r}")
+    if media_info is None:
+        info = probe_media(input_path, max_duration_sec=max_duration_sec)
+        return info, Path(info.source_path)
+
+    resolved_in = _validate_input_file(input_path)
+    resolved_info = _validate_input_file(media_info.source_path)
+    if resolved_in != resolved_info:
+        raise IngestError(
+            f"media_info.source_path ({resolved_info}) does not match input path ({resolved_in})"
+        )
+    if (
+        isinstance(media_info.duration_sec, bool)
+        or not math.isfinite(media_info.duration_sec)
+        or media_info.duration_sec <= 0.0
+    ):
+        raise IngestError("could not determine a valid positive media duration")
+    if media_info.duration_sec > max_duration_sec:
+        raise IngestError(
+            f"media duration {media_info.duration_sec:.2f}s exceeds limit of {max_duration_sec:.2f}s"
+        )
+    return media_info, resolved_in
+
+
 def ingest_media(
     input_path: str | Path,
     work_dir: str | Path,
@@ -355,6 +386,7 @@ def ingest_media(
     output_name: str = "audio_48k.wav",
     max_duration_sec: float = MAX_DURATION_SEC,
     timeout_sec: float = 300.0,
+    media_info: MediaInfo | None = None,
     on_progress: Callable[[float, float], None] | None = None,
 ) -> IngestResult:
     """Extract normalized PCM float32 WAV audio and media_info.json into work_dir."""
@@ -365,7 +397,11 @@ def ingest_media(
     if not output_name or "/" in output_name or "\\" in output_name or output_name in (".", "..") or "\x00" in output_name:
         raise ValueError(f"invalid output_name: {output_name!r}")
 
-    info = probe_media(input_path, max_duration_sec=max_duration_sec)
+    info, resolved_src = _resolve_media_info(
+        input_path,
+        media_info=media_info,
+        max_duration_sec=max_duration_sec,
+    )
     if not info.has_audio:
         raise IngestError(f"input media contains no audio stream: {info.source_path}")
 
@@ -387,7 +423,7 @@ def ingest_media(
         "-protocol_whitelist",
         "file",
         "-i",
-        info.source_path,
+        str(resolved_src),
         "-map",
         "0:a:0",
         "-vn",
@@ -424,13 +460,14 @@ def remux_audio_into_video(
     *,
     audio_bitrate: str = "192k",
     timeout_sec: float = 300.0,
+    media_info: MediaInfo | None = None,
     on_progress: Callable[[float, float], None] | None = None,
 ) -> Path:
     """Remux a replacement audio track onto source_video without re-encoding video."""
     if not _BITRATE_RE.match(audio_bitrate):
         raise ValueError(f"invalid audio_bitrate: {audio_bitrate!r}")
 
-    video_info = probe_media(source_video)
+    video_info, resolved_src = _resolve_media_info(source_video, media_info=media_info)
     if not video_info.has_video:
         raise IngestError(f"source_video contains no video stream: {video_info.source_path}")
     audio_path = _validate_input_file(audio_wav)
@@ -451,7 +488,7 @@ def remux_audio_into_video(
         "-protocol_whitelist",
         "file",
         "-i",
-        video_info.source_path,
+        str(resolved_src),
         "-protocol_whitelist",
         "file",
         "-i",

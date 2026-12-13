@@ -15,10 +15,8 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import soundfile as sf
 
-from chimera_cover.analyze import resample_mono
-from chimera_cover.ingest import IngestError, _validate_input_file
+from chimera_cover._audio import inspect_wav_file, read_wav_mono, resample_mono
 from chimera_cover.ir import (
     MAX_DURATION_SEC,
     MAX_SAMPLE_RATE,
@@ -614,31 +612,9 @@ def transcribe_vocals(
 
     resolved_vad = resolve_vad_model(vad_model, models_dir=models_dir)
 
-    try:
-        resolved = _validate_input_file(audio_path)
-    except IngestError as exc:
-        raise TranscribeError(str(exc)) from exc
-
-    try:
-        info = sf.info(str(resolved))
-    except Exception as exc:
-        raise TranscribeError(f"failed to read audio header for {resolved}: {exc}") from exc
-
-    if not (MIN_SAMPLE_RATE <= info.samplerate <= MAX_SAMPLE_RATE):
-        raise TranscribeError(
-            f"sample rate {info.samplerate} Hz outside supported range {MIN_SAMPLE_RATE}..{MAX_SAMPLE_RATE}"
-        )
-    if info.frames <= 0:
-        raise TranscribeError(f"input audio contains zero frames: {resolved}")
-    duration_sec = info.frames / info.samplerate
-    if duration_sec > max_duration_sec:
-        raise TranscribeError(
-            f"audio duration {duration_sec:.2f}s exceeds limit of {max_duration_sec:.2f}s"
-        )
-    if info.channels not in (1, 2):
-        raise TranscribeError(
-            f"expected mono or stereo WAV, got {info.channels} channels; run chimera-cover ingest first"
-        )
+    meta = inspect_wav_file(audio_path, max_duration_sec=max_duration_sec, error_cls=TranscribeError)
+    resolved = meta.path
+    duration_sec = meta.duration_sec
 
     _emit_stage("load", f"Verifying SafeTensors bundle ({model_id}) and loading audio")
     try:
@@ -646,16 +622,10 @@ def transcribe_vocals(
     except ModelError as exc:
         raise TranscribeError(str(exc)) from exc
 
-    raw, orig_sr = sf.read(str(resolved), dtype="float32", always_2d=True)
-    if raw.ndim != 2 or raw.shape[0] == 0 or raw.shape[1] not in (1, 2):
-        raise TranscribeError(f"unexpected audio array shape: {raw.shape}")
-    if not np.all(np.isfinite(raw)):
-        raise TranscribeError("input audio contains non-finite (NaN/Inf) samples")
-    mono = raw[:, 0] if raw.shape[1] == 1 else np.mean(raw, axis=1, dtype=np.float32)
-    del raw
+    mono, orig_sr = read_wav_mono(resolved, error_cls=TranscribeError)
 
     target_sr = spec.asr.sample_rate
-    mono_16k = normalize_asr_audio(resample_mono(mono, orig_sr, target_sr))
+    mono_16k = normalize_asr_audio(resample_mono(mono, orig_sr, target_sr, error_cls=TranscribeError))
     del mono
 
     if resolved_vad is not None:

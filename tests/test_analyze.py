@@ -442,3 +442,47 @@ def test_formant_and_lower_register_body_mix() -> None:
     t = np.arange(sr, dtype=np.float64) / sr
     pure_sine = (0.25 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
     assert estimate_vocal_formants(pure_sine, sr, ts[:40], np.full(40, 220.0), np.ones(40, dtype=bool)) == (None, None)
+
+
+def test_analyze_vocals_cleans_f0_track_only_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import chimera_cover.analyze as analyze_mod
+    import chimera_cover.pitch as pitch_mod
+
+    sr = 48_000
+    wav = tmp_path / "melody.wav"
+    audio = _synth_stepped_melody([(220.0, 0.0, 0.5), (261.63, 0.5, 1.0)], sr=sr)
+    sf.write(wav, audio, sr, subtype="FLOAT")
+
+    calls = 0
+    orig_clean = pitch_mod.clean_raw_f0_track
+
+    def _spy_clean(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_clean(*args, **kwargs)
+
+    monkeypatch.setattr(analyze_mod, "clean_raw_f0_track", _spy_clean)
+    monkeypatch.setattr(pitch_mod, "clean_raw_f0_track", _spy_clean)
+
+    analysis, _ = analyze_vocals(wav, num_threads=1)
+    assert calls == 1
+    assert analysis.voiced_ratio > 0.5
+
+    # Pre-cleaned tuple produces identical output to uncached resample_f0_to_grid.
+    raw_ts = np.arange(0.0, 0.5, 0.016)
+    raw_pitch = np.full_like(raw_ts, 220.0)
+    raw_conf = np.full_like(raw_ts, 0.9)
+    t_grid = np.arange(0.0, 0.48, 0.01)
+    cleaned = orig_clean(raw_ts, raw_pitch, raw_conf, fmin=65.0, fmax=1_100.0, confidence_threshold=0.5)
+    f0_a, c_a, v_a = resample_f0_to_grid(
+        raw_ts, raw_pitch, raw_conf, t_grid, fmin=65.0, fmax=1_100.0, confidence_threshold=0.5
+    )
+    f0_b, c_b, v_b = resample_f0_to_grid(
+        raw_ts, raw_pitch, raw_conf, t_grid, fmin=65.0, fmax=1_100.0, confidence_threshold=0.5, cleaned=cleaned
+    )
+    assert np.array_equal(f0_a, f0_b)
+    assert np.array_equal(c_a, c_b)
+    assert np.array_equal(v_a, v_b)
