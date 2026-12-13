@@ -14,7 +14,9 @@ from chimera_cover.cli import main as cli_main
 from chimera_cover.models import DEFAULT_DEREVERB_MODEL, DEFAULT_LEAD_MODEL, MODEL_REGISTRY, MdxNetParams, ModelError, ModelSpec
 from chimera_cover.separate import (
     SeparationError,
+    _create_ort_session,
     compute_audio_stats,
+    compute_wav_audio_stats,
     mdx_istft,
     mdx_stft,
     resample_stereo,
@@ -618,6 +620,7 @@ def test_separate_lead_isolation_and_auto_dereverb(
     assert "Vocals (backing)" in out_auto
     assert (tmp_path / "cli_lead_auto" / "vocals_backing.wav").is_file()
     assert (tmp_path / "cli_lead_auto" / "vocals_wet.wav").is_file()
+    assert not any(p.name.startswith(".sep_tmp_") for p in (tmp_path / "cli_lead_auto").iterdir())
 
     rc_no_dr = cli_main(
         [
@@ -639,3 +642,48 @@ def test_separate_lead_isolation_and_auto_dereverb(
     dereverb_path.write_bytes(b"corrupt")
     with pytest.raises(ModelError, match="corrupt"):
         resolve_dereverb_model("auto", models_dir=cache_dir)
+
+
+def test_streaming_audio_stats_ort_arena_and_temp_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import onnxruntime as ort
+
+    # Parity on non-contiguous .T stereo buffer and short (< hop) clip.
+    sr = 48_000
+    t = np.arange(sr // 2 + 123, dtype=np.float32) / sr
+    ch0 = 0.3 * np.sin(2.0 * np.pi * 220.0 * t)
+    ch1 = 0.15 * np.sin(2.0 * np.pi * 330.0 * t)
+    stereo_nc = np.column_stack([ch0, ch1]).T  # non-contiguous (2, N)
+
+    stats = compute_audio_stats(stereo_nc, sr)
+    arr64 = np.asarray(stereo_nc, dtype=np.float64)
+    exp_peak = 20.0 * np.log10(np.max(np.abs(arr64)))
+    exp_rms = 20.0 * np.log10(np.sqrt(np.mean(arr64 * arr64)))
+    assert stats.peak_dbfs == pytest.approx(float(exp_peak), abs=1e-6)
+    assert stats.rms_dbfs == pytest.approx(float(exp_rms), abs=1e-6)
+
+    wav_path = tmp_path / "stats.wav"
+    sf.write(wav_path, stereo_nc.T, sr, subtype="FLOAT")
+    wav_stats = compute_wav_audio_stats(wav_path)
+    assert wav_stats.peak_dbfs == pytest.approx(stats.peak_dbfs, abs=1e-6)
+    assert wav_stats.rms_dbfs == pytest.approx(stats.rms_dbfs, abs=1e-6)
+    assert wav_stats.active_ratio == pytest.approx(stats.active_ratio, abs=1e-6)
+
+    # Short (< 100 ms hop) clip no longer raises reshape ValueError.
+    short = np.full((2, 500), 0.25, dtype=np.float32)
+    short_stats = compute_audio_stats(short, sr)
+    assert short_stats.active_ratio == pytest.approx(1.0)
+
+    # ORT session disables CPU memory arena to prevent power-of-2 BFC arena bloat.
+    seen_opts: list[ort.SessionOptions] = []
+
+    class _DummySession:
+        def __init__(self, path: str, sess_options: ort.SessionOptions, providers: list[str]) -> None:
+            seen_opts.append(sess_options)
+
+    monkeypatch.setattr(ort, "InferenceSession", _DummySession)
+    _create_ort_session(tmp_path / "dummy.onnx", num_threads=2)
+    assert len(seen_opts) == 1
+    assert seen_opts[0].enable_cpu_mem_arena is False

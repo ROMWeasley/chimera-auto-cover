@@ -618,3 +618,37 @@ def test_load_alignment_windows_and_cli_transcript_flag(
     loaded = load_alignment(work_dir / "alignment.json")
     assert loaded.diagnostics is not None and loaded.diagnostics.windowed is True
     assert [w.text for w in loaded.words] == ["Hello", "world"]
+
+
+def test_ctc_forced_align_sqrt_checkpoint_matches_direct_exactly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import chimera_cover.align as align_mod
+
+    rng = np.random.default_rng(12345)
+    targets = prepare_lyric_targets("HELLO ALL IN NO", EN_VOCAB, language="en")
+    for n_frames in (128, 175):
+        raw = rng.normal(-4.0, 1.5, size=(n_frames, len(EN_VOCAB))).astype(np.float32)
+        # Boost plausible target path peaks so alignment is non-trivial.
+        raw[:, 0] += 2.0
+        lp = raw - np.log(np.sum(np.exp(raw), axis=1, keepdims=True))
+
+        direct = ctc_forced_align(
+            lp,
+            targets,
+            blank_id=0,
+            frame_duration_sec=0.02,
+            duration_sec=n_frames * 0.02,
+            word_delim_id=4,
+        )
+        with monkeypatch.context() as m:
+            m.setattr(align_mod, "_VITERBI_DIRECT_MAX_CELLS", 1)
+            checkpointed = ctc_forced_align(
+                lp,
+                targets,
+                blank_id=0,
+                frame_duration_sec=0.02,
+                duration_sec=n_frames * 0.02,
+                word_delim_id=4,
+            )
+        assert checkpointed == direct

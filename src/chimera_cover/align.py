@@ -54,6 +54,7 @@ MAX_LYRICS_BYTES = 256 * 1024
 
 MIN_NORM_STD = 1e-4
 QUIET_CHUNK_STD_FLOOR_RATIO = 0.10
+_VITERBI_DIRECT_MAX_CELLS = 16_000_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -290,6 +291,36 @@ def _min_ctc_frames(targets: Sequence[TargetWord]) -> int:
     return len(flat) + sum(1 for a, b in zip(flat, flat[1:]) if a == b)
 
 
+def _viterbi_step(
+    dp: np.ndarray,
+    emit_t: np.ndarray,
+    can_skip: np.ndarray,
+    prev_step1: np.ndarray,
+    prev_step2: np.ndarray,
+    bp_out: np.ndarray,
+) -> np.ndarray:
+    prev_step1[0] = -np.inf
+    prev_step1[1:] = dp[:-1]
+    prev_step2.fill(-np.inf)
+    np.copyto(prev_step2[2:], dp[:-2], where=can_skip[2:])
+
+    best = dp.copy()
+    bp_out.fill(0)
+
+    mask1 = prev_step1 > best
+    if np.any(mask1):
+        best[mask1] = prev_step1[mask1]
+        bp_out[mask1] = 1
+
+    mask2 = prev_step2 > best
+    if np.any(mask2):
+        best[mask2] = prev_step2[mask2]
+        bp_out[mask2] = 2
+
+    best += emit_t
+    return best
+
+
 def ctc_forced_align(
     log_probs: np.ndarray,
     targets: list[TargetWord],
@@ -367,29 +398,43 @@ def ctc_forced_align(
     dp[0] = float(log_probs_ext[0, state_tokens[0]])
     dp[1] = float(log_probs_ext[0, state_tokens[1]])
 
-    backpointers = np.zeros((n_frames, n_states), dtype=np.uint8)
-    for t in range(1, n_frames):
-        prev_stay = dp
-        prev_step1 = np.full(n_states, -np.inf, dtype=np.float64)
-        prev_step1[1:] = dp[:-1]
-        prev_step2 = np.full(n_states, -np.inf, dtype=np.float64)
-        prev_step2[2:] = np.where(can_skip[2:], dp[:-2], -np.inf)
+    prev_step1 = np.empty(n_states, dtype=np.float64)
+    prev_step2 = np.empty(n_states, dtype=np.float64)
+    use_direct = (n_frames * n_states) <= _VITERBI_DIRECT_MAX_CELLS
 
-        best = prev_stay
-        bp_t = np.zeros(n_states, dtype=np.uint8)
+    if use_direct:
+        backpointers = np.zeros((n_frames, n_states), dtype=np.uint8)
+        for t in range(1, n_frames):
+            dp = _viterbi_step(
+                dp,
+                log_probs_ext[t, state_tokens],
+                can_skip,
+                prev_step1,
+                prev_step2,
+                backpointers[t],
+            )
+    else:
+        block_size = max(64, int(math.ceil(math.sqrt(8.0 * n_frames))))
+        block_starts = list(range(0, n_frames, block_size))
+        checkpoints = np.empty((len(block_starts), n_states), dtype=np.float64)
+        checkpoints[0] = dp
+        bp_scratch = np.empty(n_states, dtype=np.uint8)
+        next_cp_idx = 1
+        next_cp_t = block_starts[1] if len(block_starts) > 1 else n_frames
 
-        mask1 = prev_step1 > best
-        if np.any(mask1):
-            best = np.where(mask1, prev_step1, best)
-            bp_t[mask1] = 1
-
-        mask2 = prev_step2 > best
-        if np.any(mask2):
-            best = np.where(mask2, prev_step2, best)
-            bp_t[mask2] = 2
-
-        dp = best + log_probs_ext[t, state_tokens]
-        backpointers[t] = bp_t
+        for t in range(1, n_frames):
+            dp = _viterbi_step(
+                dp,
+                log_probs_ext[t, state_tokens],
+                can_skip,
+                prev_step1,
+                prev_step2,
+                bp_scratch,
+            )
+            if t == next_cp_t:
+                checkpoints[next_cp_idx] = dp
+                next_cp_idx += 1
+                next_cp_t = block_starts[next_cp_idx] if next_cp_idx < len(block_starts) else n_frames
 
     end_state = n_states - 1 if dp[n_states - 1] >= dp[n_states - 2] else n_states - 2
     best_score = float(dp[end_state])
@@ -398,10 +443,30 @@ def ctc_forced_align(
 
     path = np.empty(n_frames, dtype=np.int64)
     state = end_state
-    for t in range(n_frames - 1, -1, -1):
-        path[t] = state
-        if t > 0:
-            state -= int(backpointers[t, state])
+    if use_direct:
+        for t in range(n_frames - 1, -1, -1):
+            path[t] = state
+            if t > 0:
+                state -= int(backpointers[t, state])
+    else:
+        block_bp = np.empty((block_size, n_states), dtype=np.uint8)
+        for b_idx in range(len(block_starts) - 1, -1, -1):
+            t0 = block_starts[b_idx]
+            t_end = block_starts[b_idx + 1] if (b_idx + 1 < len(block_starts)) else (n_frames - 1)
+            dp_blk = checkpoints[b_idx].copy()
+            for t in range(t0 + 1, t_end + 1):
+                dp_blk = _viterbi_step(
+                    dp_blk,
+                    log_probs_ext[t, state_tokens],
+                    can_skip,
+                    prev_step1,
+                    prev_step2,
+                    block_bp[t - t0 - 1],
+                )
+            for t in range(t_end, t0, -1):
+                path[t] = state
+                state -= int(block_bp[t - t0 - 1, state])
+            path[t0] = state
 
     char_start_frames = np.full(n_chars, -1, dtype=np.int64)
     char_end_frames = np.full(n_chars, -1, dtype=np.int64)

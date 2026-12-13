@@ -437,18 +437,15 @@ def estimate_vocal_formants(
         idxs = idxs[np.linspace(0, idxs.size - 1, LPC_MAX_SAMPLE_FRAMES, dtype=int)]
 
     g = math.gcd(sample_rate, LPC_SAMPLE_RATE_HZ)
-    mono_10k = scipy.signal.resample_poly(
-        mono.astype(np.float64, copy=False),
-        LPC_SAMPLE_RATE_HZ // g,
-        sample_rate // g,
-    )
+    up = LPC_SAMPLE_RATE_HZ // g
+    down = sample_rate // g
+    total_10k = (mono.size * up + down - 1) // down
     win_len = int(round(LPC_WINDOW_SEC * LPC_SAMPLE_RATE_HZ))
-    if mono_10k.size < win_len + 16:
+    if total_10k < win_len + 16:
         return None, None
 
-    pre = np.empty_like(mono_10k)
-    pre[0] = mono_10k[0]
-    pre[1:] = mono_10k[1:] - LPC_PRE_EMPHASIS * mono_10k[:-1]
+    pad_out = max(20, int(math.ceil(10.0 * max(up, down) / down)) + 4)
+    phase_aligned = down <= max(1, sample_rate // 4)
     half = win_len // 2
     win = scipy.signal.windows.hann(win_len, sym=False)
 
@@ -463,10 +460,40 @@ def estimate_vocal_formants(
     for idx in idxs:
         center = int(round(float(ts_arr[idx]) * LPC_SAMPLE_RATE_HZ))
         start = center - half
-        if start < 0 or start + win_len > pre.size:
+        if start < 0 or start + win_len > total_10k:
             continue
 
-        frame = pre[start : start + win_len] * win
+        if phase_aligned:
+            need_out_start = max(0, start - 1 - pad_out)
+            need_out_end = min(total_10k, start + win_len + pad_out)
+            q_start = need_out_start // up
+            in_start = q_start * down
+            out_offset = q_start * up
+            in_end = min(mono.size, int(math.ceil(need_out_end * down / up)) + down)
+        else:
+            pad_in = max(32, int(round(0.025 * sample_rate)))
+            in_center = int(round(float(ts_arr[idx]) * sample_rate))
+            half_in = int(round(0.5 * LPC_WINDOW_SEC * sample_rate))
+            in_start = max(0, in_center - half_in - pad_in)
+            in_end = min(mono.size, in_center + half_in + pad_in)
+            out_offset = int(round(in_start * up / down))
+
+        if in_end <= in_start:
+            continue
+        seg_10k = scipy.signal.resample_poly(
+            mono[in_start:in_end].astype(np.float64, copy=False),
+            up,
+            down,
+        )
+        loc_start = start - out_offset
+        if loc_start < 0 or loc_start + win_len > seg_10k.size:
+            continue
+
+        seg_pre = np.empty_like(seg_10k)
+        seg_pre[0] = seg_10k[0]
+        seg_pre[1:] = seg_10k[1:] - LPC_PRE_EMPHASIS * seg_10k[:-1]
+
+        frame = seg_pre[loc_start : loc_start + win_len] * win
         spec = np.abs(np.fft.rfft(frame, n=n_spec)) ** 2
         lo_e = float(np.sum(spec[lo_mask]))
         hi_e = float(np.sum(spec[hi_mask]))

@@ -386,9 +386,12 @@ def test_detect_speech_probs_silero_mock_contract(monkeypatch: pytest.MonkeyPatc
 
     calls: list[dict[str, object]] = []
 
+    seen_arena: list[bool] = []
+
     class _FakeSession:
         def __init__(self, path: str, providers: list[str], sess_options: object) -> None:
             assert providers == ["CPUExecutionProvider"]
+            seen_arena.append(bool(getattr(sess_options, "enable_cpu_mem_arena")))
 
         def run(self, _outputs: object, inputs: dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
             inp = inputs["input"]
@@ -411,6 +414,7 @@ def test_detect_speech_probs_silero_mock_contract(monkeypatch: pytest.MonkeyPatc
     # Second frame must receive the last 64 samples of frame 0 as context.
     assert np.allclose(calls[0]["tail"], np.zeros(64, dtype=np.float32))
     assert np.allclose(calls[1]["tail"], audio[512 - 64 : 512])
+    assert seen_arena == [False]
 
 
 def test_extract_whisper_segments_offsets_and_clamping() -> None:

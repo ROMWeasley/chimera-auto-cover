@@ -301,6 +301,10 @@ def detect_speech_probs_silero(
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = max(1, min(4, int(num_threads)))
     opts.inter_op_num_threads = 1
+    opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    opts.enable_mem_pattern = True
+    opts.enable_cpu_mem_arena = False
+    opts.log_severity_level = 3
 
     session = ort.InferenceSession(
         str(model_path),
@@ -317,16 +321,19 @@ def detect_speech_probs_silero(
 
         state = np.zeros((2, 1, 128), dtype=np.float32)
         context = np.zeros((1, context_samples), dtype=np.float32)
+        inp = np.empty((1, context_samples + window_samples), dtype=np.float32)
         sr_arr = np.array(sample_rate, dtype=np.int64)
 
         for idx in range(n_frames):
-            frame = arr[idx * window_samples : (idx + 1) * window_samples].reshape(1, window_samples)
+            frame = arr[idx * window_samples : (idx + 1) * window_samples]
             # Silero v5/v6 expects [context (64), frame (512)] = 576 samples at 16 kHz.
-            inp = np.concatenate((context, frame), axis=1).astype(np.float32, copy=False)
+            if context_samples > 0:
+                inp[:, :context_samples] = context
+            inp[0, context_samples:] = frame
             out, state = session.run(None, {"input": inp, "state": state, "sr": sr_arr})
             probs[idx] = float(out[0, 0])
             if context_samples > 0:
-                context = inp[:, -context_samples:]
+                np.copyto(context, inp[:, -context_samples:])
         return probs
     finally:
         del session
@@ -435,15 +442,19 @@ def plan_vocal_chunks(
     n_samples = mono_audio.size
     hop = max(1, int(round(0.1 * sample_rate)))
     n_full = n_samples // hop
-    sq = mono_audio.astype(np.float64, copy=False) ** 2
+    has_tail = n_samples > n_full * hop
+    frame_sq = np.empty(n_full + (1 if has_tail else 0), dtype=np.float64)
 
-    frame_sq_parts: list[np.ndarray] = []
-    if n_full > 0:
-        frame_sq_parts.append(np.mean(sq[: n_full * hop].reshape(n_full, hop), axis=1))
-    if n_samples > n_full * hop:
-        frame_sq_parts.append(np.array([float(np.mean(sq[n_full * hop :]))], dtype=np.float64))
-
-    frame_sq = frame_sq_parts[0] if len(frame_sq_parts) == 1 else np.concatenate(frame_sq_parts)
+    frames_per_block = max(1, 65_536 // hop)
+    f_pos = 0
+    while f_pos < n_full:
+        f_end = min(n_full, f_pos + frames_per_block)
+        blk = mono_audio[f_pos * hop : f_end * hop].astype(np.float64, copy=False)
+        frame_sq[f_pos:f_end] = np.mean((blk * blk).reshape(f_end - f_pos, hop), axis=1)
+        f_pos = f_end
+    if has_tail:
+        tail = mono_audio[n_full * hop :].astype(np.float64, copy=False)
+        frame_sq[n_full] = float(np.mean(tail * tail))
     frame_dbfs = 10.0 * np.log10(np.maximum(frame_sq, 1e-12))
     active = frame_dbfs > activity_dbfs
     if not np.any(active):

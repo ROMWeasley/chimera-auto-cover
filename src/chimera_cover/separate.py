@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import gc
 import math
+import os
+import shutil
+import tempfile
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -35,6 +38,12 @@ LEAD_MIN_PRE_ACTIVE_RATIO = 0.10
 LEAD_MIN_ACTIVE_RETENTION = 0.40
 LEAD_MAX_RMS_DROP_DB = 7.0
 
+_STATS_FRAME_HZ = 10
+_STATS_ACTIVE_RMS_THRESHOLD = 0.01
+_STATS_BLOCK_TARGET_SAMPLES = 65_536
+_WAV_IO_BLOCK_FRAMES = 65_536
+_RESAMPLE_BLOCK_TARGET_SAMPLES = 81_920
+
 
 class SeparationError(RuntimeError):
     """Raised when input validation, ONNX session setup, or stem separation fails."""
@@ -53,52 +62,112 @@ class AudioStats:
     file_size_bytes: int | None = None
 
 
+class _StatsAccumulator:
+    """Streaming float64 accumulator for peak, RMS, and 100 ms active-frame ratio."""
+
+    def __init__(self, sample_rate: int, channels: int) -> None:
+        self.sample_rate = sample_rate
+        self.channels = channels
+        self.hop = max(1, sample_rate // _STATS_FRAME_HZ)
+        self.n_samples = 0
+        self.peak = 0.0
+        self.total_sq_sum = 0.0
+        self.active_count = 0
+        self.total_frames = 0
+        self._rem_sq: np.ndarray | None = None
+
+    def update(self, block_cn: np.ndarray) -> None:
+        if block_cn.shape[1] == 0:
+            return
+        blk_f64 = np.asarray(block_cn, dtype=np.float64)
+        self.n_samples += blk_f64.shape[1]
+        blk_peak = float(np.max(np.abs(blk_f64)))
+        if blk_peak > self.peak:
+            self.peak = blk_peak
+        sq = blk_f64 * blk_f64
+        self.total_sq_sum += float(np.sum(sq))
+        mono_sq = np.mean(sq, axis=0)
+        if self._rem_sq is not None:
+            mono_sq = np.concatenate((self._rem_sq, mono_sq))
+            self._rem_sq = None
+
+        n_full = mono_sq.size // self.hop
+        usable = n_full * self.hop
+        if n_full > 0:
+            frame_rms = np.sqrt(np.mean(mono_sq[:usable].reshape(n_full, self.hop), axis=1))
+            self.active_count += int(np.sum(frame_rms > _STATS_ACTIVE_RMS_THRESHOLD))
+            self.total_frames += n_full
+        if usable < mono_sq.size:
+            self._rem_sq = mono_sq[usable:].copy()
+
+    def finish(self, *, file_size_bytes: int | None = None) -> AudioStats:
+        if self._rem_sq is not None and self._rem_sq.size > 0:
+            tail_rms = float(np.sqrt(np.mean(self._rem_sq)))
+            if tail_rms > _STATS_ACTIVE_RMS_THRESHOLD:
+                self.active_count += 1
+            self.total_frames += 1
+            self._rem_sq = None
+
+        duration_sec = self.n_samples / self.sample_rate
+        peak_dbfs = 20.0 * math.log10(self.peak) if self.peak > 1e-12 else float("-inf")
+        rms = math.sqrt(self.total_sq_sum / max(1, self.channels * self.n_samples))
+        rms_dbfs = 20.0 * math.log10(rms) if rms > 1e-12 else float("-inf")
+        active_ratio = self.active_count / max(1, self.total_frames)
+        return AudioStats(
+            duration_sec=duration_sec,
+            sample_rate=self.sample_rate,
+            channels=self.channels,
+            peak_dbfs=peak_dbfs,
+            rms_dbfs=rms_dbfs,
+            active_ratio=active_ratio,
+            file_size_bytes=file_size_bytes,
+        )
+
+
 def compute_audio_stats(
     audio: np.ndarray,
     sample_rate: int,
     *,
     file_size_bytes: int | None = None,
 ) -> AudioStats:
-    """Compute peak/RMS dBFS and active frame ratio for (C, N) audio."""
+    """Compute peak/RMS dBFS and active frame ratio for (C, N) audio in bounded blocks."""
     if audio.ndim != 2 or audio.shape[0] not in (1, 2) or audio.shape[1] == 0:
         raise SeparationError(f"expected non-empty (1|2, N) audio array, got shape {audio.shape}")
     if sample_rate <= 0:
         raise ValueError(f"sample_rate must be > 0, got {sample_rate}")
 
     channels, n_samples = audio.shape
-    duration_sec = n_samples / sample_rate
-    peak = float(np.max(np.abs(audio)))
-    peak_dbfs = 20.0 * math.log10(peak) if peak > 1e-12 else float("-inf")
-    rms = float(np.sqrt(np.mean(audio.astype(np.float64) ** 2)))
-    rms_dbfs = 20.0 * math.log10(rms) if rms > 1e-12 else float("-inf")
+    acc = _StatsAccumulator(sample_rate, channels)
+    frames_per_block = max(1, _STATS_BLOCK_TARGET_SAMPLES // acc.hop)
+    block_samples = frames_per_block * acc.hop
+    for pos in range(0, n_samples, block_samples):
+        acc.update(audio[:, pos : min(n_samples, pos + block_samples)])
+    return acc.finish(file_size_bytes=file_size_bytes)
 
-    mono_sq = np.mean(audio.astype(np.float64) ** 2, axis=0)
-    hop = max(1, sample_rate // 10)
-    n_frames = max(1, n_samples // hop)
-    usable = n_frames * hop
-    if usable >= hop:
-        frame_rms = np.sqrt(np.mean(mono_sq[:usable].reshape(n_frames, hop), axis=1))
-        if n_samples > usable:
-            tail_rms = float(np.sqrt(np.mean(mono_sq[usable:])))
-            active_count = int(np.sum(frame_rms > 0.01)) + (1 if tail_rms > 0.01 else 0)
-            total_frames = n_frames + 1
-        else:
-            active_count = int(np.sum(frame_rms > 0.01))
-            total_frames = n_frames
-    else:
-        active_count = 1 if float(np.sqrt(np.mean(mono_sq))) > 0.01 else 0
-        total_frames = 1
 
-    active_ratio = active_count / total_frames
-    return AudioStats(
-        duration_sec=duration_sec,
-        sample_rate=sample_rate,
-        channels=channels,
-        peak_dbfs=peak_dbfs,
-        rms_dbfs=rms_dbfs,
-        active_ratio=active_ratio,
-        file_size_bytes=file_size_bytes,
-    )
+def compute_wav_audio_stats(
+    wav_path: str | Path,
+    *,
+    file_size_bytes: int | None = None,
+) -> AudioStats:
+    """Stream a local mono or stereo WAV file to compute AudioStats with minimal RAM."""
+    path = Path(wav_path)
+    with sf.SoundFile(str(path), "r") as fh:
+        if fh.channels not in (1, 2) or fh.frames <= 0 or fh.samplerate <= 0:
+            raise SeparationError(
+                f"invalid WAV for stats: channels={fh.channels}, frames={fh.frames}, sr={fh.samplerate}"
+            )
+        acc = _StatsAccumulator(fh.samplerate, fh.channels)
+        frames_per_block = max(1, _STATS_BLOCK_TARGET_SAMPLES // acc.hop)
+        block_samples = frames_per_block * acc.hop
+        for blk in fh.blocks(blocksize=block_samples, dtype="float32", always_2d=True):
+            acc.update(blk.T)
+    if file_size_bytes is None:
+        try:
+            file_size_bytes = path.stat().st_size
+        except OSError:
+            file_size_bytes = None
+    return acc.finish(file_size_bytes=file_size_bytes)
 
 
 @dataclass(slots=True)
@@ -239,7 +308,8 @@ def _create_ort_session(model_path: Path, *, num_threads: int = 2) -> ort.Infere
     opts.inter_op_num_threads = 1
     opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
     opts.enable_mem_pattern = True
-    opts.enable_cpu_mem_arena = True
+    # Disable CPU BFC arena power-of-2 doubling (cuts FoxJoy 512-frame RSS ~4.2 -> ~2.4 GiB).
+    opts.enable_cpu_mem_arena = False
     opts.log_severity_level = 3
 
     try:
@@ -277,30 +347,18 @@ def _validate_mdx_session_io(
     return inp.name, out.name
 
 
-def run_mdx_onnx(
-    stereo: np.ndarray,
+def _run_mdx_onnx_stream(
+    n_samples: int,
+    read_slice_fn: Callable[[int, int], np.ndarray],
+    write_slice_fn: Callable[[int, int, np.ndarray], None],
     model_path: Path,
     params: MdxNetParams,
     *,
-    overlap: float = 0.25,
-    num_threads: int = 2,
-    on_progress: Callable[[int, int], None] | None = None,
-) -> np.ndarray:
-    """Run windowed overlap-add MDX-Net ONNX inference on (2, N) audio at params.sample_rate."""
-    if stereo.ndim != 2 or stereo.shape[0] != 2 or stereo.shape[1] == 0:
-        raise SeparationError(f"expected non-empty (2, N) stereo audio, got shape {stereo.shape}")
-    if isinstance(overlap, bool) or not math.isfinite(overlap) or not (0.0 <= overlap <= 0.75):
-        raise ValueError(f"overlap must be in [0.0, 0.75], got {overlap!r}")
-    if not np.all(np.isfinite(stereo)):
-        raise SeparationError("input audio contains non-finite (NaN/Inf) samples")
-
-    peak = float(np.max(np.abs(stereo)))
-    if peak <= 1e-8:
-        if on_progress is not None:
-            on_progress(1, 1)
-        return np.zeros_like(stereo, dtype=np.float32)
-
-    mix = (stereo / peak).astype(np.float32, copy=False)
+    peak: float,
+    overlap: float,
+    num_threads: int,
+    on_progress: Callable[[int, int], None] | None,
+) -> int:
     trim = params.n_fft // 2
     chunk_size = params.hop_length * (params.dim_t - 1)
     gen_size = chunk_size - 2 * trim
@@ -309,26 +367,49 @@ def run_mdx_onnx(
             f"invalid MDX-Net windowing: chunk_size={chunk_size} must exceed 2*trim={2 * trim}"
         )
 
-    n_samples = mix.shape[1]
     right_pad = max(trim, chunk_size - trim - n_samples)
-    padded = np.concatenate(
-        [np.zeros((2, trim), dtype=np.float32), mix, np.zeros((2, right_pad), dtype=np.float32)],
-        axis=1,
-    )
-    padded_len = padded.shape[1]
+    padded_len = trim + n_samples + right_pad
 
     step = gen_size if overlap == 0.0 else max(1, int(round((1.0 - overlap) * chunk_size)))
     starts = list(range(0, max(1, padded_len - chunk_size + 1), step))
     if starts[-1] + chunk_size < padded_len:
         starts.append(padded_len - chunk_size)
 
-    result = np.zeros((2, padded_len), dtype=np.float32)
-    divider = np.zeros((padded_len,), dtype=np.float32)
     chunk_win = (
         scipy.signal.windows.hann(chunk_size, sym=False).astype(np.float32)
         if overlap > 0.0
         else None
     )
+    chunk_buf = np.zeros((2, chunk_size), dtype=np.float32)
+    acc = np.zeros((2, chunk_size), dtype=np.float32)
+    acc_div = np.zeros((chunk_size,), dtype=np.float32)
+    buf_start = 0
+    inv_peak = np.float32(1.0 / peak)
+    out_scale = np.float32(peak * params.compensate)
+
+    def _flush_up_to(limit_padded: int) -> None:
+        nonlocal buf_start
+        if limit_padded <= buf_start:
+            return
+        v0 = max(buf_start, trim)
+        v1 = min(limit_padded, trim + n_samples)
+        if v1 > v0:
+            s0 = v0 - buf_start
+            s1 = v1 - buf_start
+            norm = (acc[:, s0:s1] / np.maximum(acc_div[s0:s1], 1e-8)) * out_scale
+            write_slice_fn(v0 - trim, v1 - trim, norm)
+
+        shift = limit_padded - buf_start
+        if shift >= chunk_size:
+            acc.fill(0.0)
+            acc_div.fill(0.0)
+        else:
+            rem = chunk_size - shift
+            acc[:, :rem] = acc[:, shift:]
+            acc[:, rem:] = 0.0
+            acc_div[:rem] = acc_div[shift:]
+            acc_div[rem:] = 0.0
+        buf_start = limit_padded
 
     session = _create_ort_session(model_path, num_threads=num_threads)
     try:
@@ -337,9 +418,24 @@ def run_mdx_onnx(
         if on_progress is not None:
             on_progress(0, total_chunks)
         for idx, start in enumerate(starts):
-            chunk = padded[:, start : start + chunk_size]
+            if start > buf_start:
+                if start - buf_start >= chunk_size:
+                    _flush_up_to(buf_start + chunk_size)
+                    buf_start = start
+                else:
+                    _flush_up_to(start)
+
+            chunk_buf.fill(0.0)
+            pad_start = start - trim
+            src0 = max(0, pad_start)
+            src1 = min(n_samples, pad_start + chunk_size)
+            if src1 > src0:
+                dst0 = src0 - pad_start
+                dst1 = dst0 + (src1 - src0)
+                chunk_buf[:, dst0:dst1] = read_slice_fn(src0, src1) * inv_peak
+
             spec_in = mdx_stft(
-                chunk,
+                chunk_buf,
                 n_fft=params.n_fft,
                 hop_length=params.hop_length,
                 dim_f=params.dim_f,
@@ -359,20 +455,73 @@ def run_mdx_onnx(
                 hop_length=params.hop_length,
                 length=chunk_size,
             )
+            off = start - buf_start
             if chunk_win is not None:
-                result[:, start : start + chunk_size] += pred * chunk_win
-                divider[start : start + chunk_size] += chunk_win
+                acc[:, off : off + chunk_size] += pred * chunk_win
+                acc_div[off : off + chunk_size] += chunk_win
             else:
-                result[:, start + trim : start + chunk_size - trim] += pred[:, trim : chunk_size - trim]
-                divider[start + trim : start + chunk_size - trim] += 1.0
+                acc[:, off + trim : off + chunk_size - trim] += pred[:, trim : chunk_size - trim]
+                acc_div[off + trim : off + chunk_size - trim] += 1.0
             if on_progress is not None:
                 on_progress(idx + 1, total_chunks)
     finally:
         del session
+        gc.collect()
 
-    out = result / np.maximum(divider, 1e-8)
-    out = out[:, trim : trim + n_samples] * (peak * params.compensate)
-    return np.ascontiguousarray(out, dtype=np.float32)
+    _flush_up_to(buf_start + chunk_size)
+    return len(starts)
+
+
+def run_mdx_onnx(
+    stereo: np.ndarray,
+    model_path: Path,
+    params: MdxNetParams,
+    *,
+    overlap: float = 0.25,
+    num_threads: int = 2,
+    on_progress: Callable[[int, int], None] | None = None,
+) -> np.ndarray:
+    """Run windowed overlap-add MDX-Net ONNX inference on (2, N) audio at params.sample_rate."""
+    if stereo.ndim != 2 or stereo.shape[0] != 2 or stereo.shape[1] == 0:
+        raise SeparationError(f"expected non-empty (2, N) stereo audio, got shape {stereo.shape}")
+    if isinstance(overlap, bool) or not math.isfinite(overlap) or not (0.0 <= overlap <= 0.75):
+        raise ValueError(f"overlap must be in [0.0, 0.75], got {overlap!r}")
+
+    n_samples = stereo.shape[1]
+    peak = 0.0
+    for pos in range(0, n_samples, _WAV_IO_BLOCK_FRAMES):
+        blk = stereo[:, pos : min(n_samples, pos + _WAV_IO_BLOCK_FRAMES)]
+        if not np.all(np.isfinite(blk)):
+            raise SeparationError("input audio contains non-finite (NaN/Inf) samples")
+        blk_peak = float(np.max(np.abs(blk)))
+        if blk_peak > peak:
+            peak = blk_peak
+
+    if peak <= 1e-8:
+        if on_progress is not None:
+            on_progress(1, 1)
+        return np.zeros_like(stereo, dtype=np.float32)
+
+    out = np.empty_like(stereo, dtype=np.float32)
+
+    def _read_mem(src0: int, src1: int) -> np.ndarray:
+        return stereo[:, src0:src1]
+
+    def _write_mem(dst0: int, dst1: int, chunk: np.ndarray) -> None:
+        out[:, dst0:dst1] = chunk
+
+    _run_mdx_onnx_stream(
+        n_samples,
+        _read_mem,
+        _write_mem,
+        model_path,
+        params,
+        peak=peak,
+        overlap=overlap,
+        num_threads=num_threads,
+        on_progress=on_progress,
+    )
+    return out
 
 
 def resolve_dereverb_model(
@@ -396,21 +545,213 @@ def resolve_dereverb_model(
     )
 
 
-def _run_mdx_pass(
-    stereo: np.ndarray,
+def _write_wav_2n_streaming(
+    path: Path,
+    audio_2n: np.ndarray,
+    sample_rate: int,
+    *,
+    subtype: str = "FLOAT",
+) -> None:
+    channels, n_samples = audio_2n.shape
+    with sf.SoundFile(str(path), "w", samplerate=sample_rate, channels=channels, subtype=subtype) as fh:
+        for pos in range(0, n_samples, _WAV_IO_BLOCK_FRAMES):
+            end = min(n_samples, pos + _WAV_IO_BLOCK_FRAMES)
+            fh.write(np.ascontiguousarray(audio_2n[:, pos:end].T, dtype=np.float32))
+
+
+def _scan_wav_to_stereo_and_stats(
+    src_wav: Path,
+    dst_stereo_wav: Path,
+    *,
+    file_size_bytes: int | None,
+) -> tuple[AudioStats, int, int, bool]:
+    """Validate finiteness, compute AudioStats, and normalize mono inputs to 2ch stereo WAV."""
+    with sf.SoundFile(str(src_wav), "r") as src_fh:
+        orig_sr = src_fh.samplerate
+        orig_n = src_fh.frames
+        channels = src_fh.channels
+        acc = _StatsAccumulator(orig_sr, channels)
+        frames_per_block = max(1, _STATS_BLOCK_TARGET_SAMPLES // acc.hop)
+        block_samples = frames_per_block * acc.hop
+
+        if channels == 2:
+            for blk in src_fh.blocks(blocksize=block_samples, dtype="float32", always_2d=True):
+                if not np.all(np.isfinite(blk)):
+                    raise SeparationError("input audio contains non-finite (NaN/Inf) samples")
+                acc.update(blk.T)
+            return acc.finish(file_size_bytes=file_size_bytes), orig_sr, orig_n, False
+
+        with sf.SoundFile(
+            str(dst_stereo_wav), "w", samplerate=orig_sr, channels=2, subtype="FLOAT"
+        ) as dst_fh:
+            for blk in src_fh.blocks(blocksize=block_samples, dtype="float32", always_2d=True):
+                if not np.all(np.isfinite(blk)):
+                    raise SeparationError("input audio contains non-finite (NaN/Inf) samples")
+                acc.update(blk.T)
+                mono = blk[:, 0]
+                dst_fh.write(np.column_stack((mono, mono)).astype(np.float32, copy=False))
+        return acc.finish(file_size_bytes=file_size_bytes), orig_sr, orig_n, True
+
+
+def _copy_wav_streaming(src_wav: Path, dst_wav: Path, *, target_len: int | None = None) -> None:
+    with sf.SoundFile(str(src_wav), "r") as src_fh:
+        with sf.SoundFile(
+            str(dst_wav),
+            "w",
+            samplerate=src_fh.samplerate,
+            channels=src_fh.channels,
+            subtype="FLOAT",
+        ) as dst_fh:
+            written = 0
+            for blk in src_fh.blocks(blocksize=_WAV_IO_BLOCK_FRAMES, dtype="float32", always_2d=True):
+                if target_len is not None:
+                    rem = target_len - written
+                    if rem <= 0:
+                        break
+                    if blk.shape[0] > rem:
+                        blk = blk[:rem]
+                dst_fh.write(blk)
+                written += blk.shape[0]
+            if target_len is not None and written < target_len:
+                rem = target_len - written
+                while rem > 0:
+                    pad_n = min(_WAV_IO_BLOCK_FRAMES, rem)
+                    dst_fh.write(np.zeros((pad_n, src_fh.channels), dtype=np.float32))
+                    rem -= pad_n
+
+
+def _resample_wav_stereo_streaming(
+    src_wav: Path,
+    dst_wav: Path,
+    src_sr: int,
+    dst_sr: int,
+    *,
+    target_len: int | None = None,
+) -> int:
+    """Stream-resample a 2-channel WAV file via phase-aligned polyphase blocks."""
+    if src_sr <= 0 or dst_sr <= 0:
+        raise ValueError(f"sample rates must be positive, got {src_sr} -> {dst_sr}")
+    if target_len is not None and target_len <= 0:
+        raise ValueError(f"target_len must be positive, got {target_len}")
+
+    if src_sr == dst_sr:
+        _copy_wav_streaming(src_wav, dst_wav, target_len=target_len)
+        return sf.info(str(dst_wav)).frames
+
+    g = math.gcd(src_sr, dst_sr)
+    up = dst_sr // g
+    down = src_sr // g
+    if down > src_sr // 4:
+        audio_2n, _ = read_wav_stereo_2n(src_wav, error_cls=SeparationError)
+        resampled = resample_stereo(audio_2n, src_sr, dst_sr, target_len=target_len)
+        del audio_2n
+        _write_wav_2n_streaming(dst_wav, resampled, dst_sr)
+        return resampled.shape[1]
+
+    with sf.SoundFile(str(src_wav), "r") as src_fh:
+        n_in = src_fh.frames
+        natural_out = (n_in * up + down - 1) // down
+        out_total = target_len if target_len is not None else natural_out
+        k_block = max(1, _RESAMPLE_BLOCK_TARGET_SAMPLES // down)
+        in_block = k_block * down
+        out_block = k_block * up
+        k_pad = max(1, int(math.ceil((10.0 * max(up, down) / down + 4.0) / up)))
+        in_pad = k_pad * down
+
+        with sf.SoundFile(str(dst_wav), "w", samplerate=dst_sr, channels=2, subtype="FLOAT") as dst_fh:
+            written = 0
+            q0 = 0
+            while written < min(out_total, natural_out):
+                in_start = q0 * down
+                if in_start >= n_in:
+                    break
+                in_end = min(n_in, in_start + in_block)
+                q_lo = max(0, q0 - k_pad)
+                lo_in = q_lo * down
+                hi_in = min(n_in, in_end + in_pad)
+
+                src_fh.seek(lo_in)
+                raw = src_fh.read(hi_in - lo_in, dtype="float32", always_2d=True)
+                res = scipy.signal.resample_poly(raw.T, up, down, axis=-1).astype(np.float32, copy=False)
+
+                trim_left = (q0 - q_lo) * up
+                want = min(out_block, min(out_total, natural_out) - written)
+                chunk_2n = res[:, trim_left : trim_left + want]
+                dst_fh.write(np.ascontiguousarray(chunk_2n.T, dtype=np.float32))
+                written += chunk_2n.shape[1]
+                q0 += k_block
+
+            while written < out_total:
+                pad_n = min(_WAV_IO_BLOCK_FRAMES, out_total - written)
+                dst_fh.write(np.zeros((pad_n, 2), dtype=np.float32))
+                written += pad_n
+    return out_total
+
+
+def _subtract_wavs_streaming(
+    minuend_wav: Path,
+    subtrahend_wav: Path,
+    out_wav: Path,
+) -> AudioStats:
+    """Compute minuend - subtrahend block-wise into out_wav and return its AudioStats."""
+    with sf.SoundFile(str(minuend_wav), "r") as a_fh, sf.SoundFile(str(subtrahend_wav), "r") as b_fh:
+        if a_fh.frames != b_fh.frames or a_fh.samplerate != b_fh.samplerate or a_fh.channels != b_fh.channels:
+            raise SeparationError(
+                f"stem shape mismatch for subtraction: ({a_fh.channels}, {a_fh.frames})@{a_fh.samplerate} "
+                f"vs ({b_fh.channels}, {b_fh.frames})@{b_fh.samplerate}"
+            )
+        acc = _StatsAccumulator(a_fh.samplerate, a_fh.channels)
+        frames_per_block = max(1, _STATS_BLOCK_TARGET_SAMPLES // acc.hop)
+        block_samples = frames_per_block * acc.hop
+        with sf.SoundFile(
+            str(out_wav),
+            "w",
+            samplerate=a_fh.samplerate,
+            channels=a_fh.channels,
+            subtype="FLOAT",
+        ) as out_fh:
+            remaining = a_fh.frames
+            while remaining > 0:
+                n_read = min(block_samples, remaining)
+                a_blk = a_fh.read(n_read, dtype="float32", always_2d=True)
+                b_blk = b_fh.read(n_read, dtype="float32", always_2d=True)
+                diff = a_blk - b_blk
+                out_fh.write(diff)
+                acc.update(diff.T)
+                remaining -= n_read
+    return acc.finish(file_size_bytes=out_wav.stat().st_size)
+
+
+def _scan_wav_peak(wav_path: Path) -> float:
+    peak = 0.0
+    with sf.SoundFile(str(wav_path), "r") as fh:
+        for blk in fh.blocks(blocksize=_WAV_IO_BLOCK_FRAMES, dtype="float32", always_2d=True):
+            blk_peak = float(np.max(np.abs(blk)))
+            if blk_peak > peak:
+                peak = blk_peak
+    return peak
+
+
+def _run_mdx_pass_wav(
+    in_wav: Path,
+    out_wav: Path,
     orig_sr: int,
     orig_n: int,
     model_id: str,
     model_path: Path,
     params: MdxNetParams,
     *,
+    tmp_dir: Path,
     stage_name: str,
     overlap: float,
     num_threads: int,
     on_stage: Callable[[str, str], None] | None,
     on_progress: Callable[[str, int, int], None] | None,
-) -> tuple[np.ndarray, int | None]:
-    """Resample to model sample rate, run ONNX inference, and resample back to orig_sr."""
+) -> int | None:
+    """Stream-resample to model rate, run sliding OLA ONNX inference, and resample back."""
+    if isinstance(overlap, bool) or not math.isfinite(overlap) or not (0.0 <= overlap <= 0.75):
+        raise ValueError(f"overlap must be in [0.0, 0.75], got {overlap!r}")
+
     chunks_total: int | None = None
 
     def _progress(done: int, total: int) -> None:
@@ -419,32 +760,70 @@ def _run_mdx_pass(
         if on_progress is not None:
             on_progress(stage_name, done, total)
 
-    if orig_sr != params.sample_rate and stage_name == "separate" and on_stage is not None:
-        on_stage("resample_in", f"Resampling {orig_sr} Hz -> {params.sample_rate} Hz")
-    model_in = resample_stereo(stereo, orig_sr, params.sample_rate)
+    needs_resample = orig_sr != params.sample_rate
+    model_in_wav = tmp_dir / f"{stage_name}_model_in.wav" if needs_resample else in_wav
+    if needs_resample:
+        if stage_name == "separate" and on_stage is not None:
+            on_stage("resample_in", f"Resampling {orig_sr} Hz -> {params.sample_rate} Hz")
+        model_n = _resample_wav_stereo_streaming(in_wav, model_in_wav, orig_sr, params.sample_rate)
+    else:
+        model_n = sf.info(str(model_in_wav)).frames
 
     if on_stage is not None:
         on_stage(stage_name, f"Running {model_id} on CPU ({num_threads} threads)")
-    pred_model_sr = run_mdx_onnx(
-        model_in,
-        model_path,
-        params,
-        overlap=overlap,
-        num_threads=num_threads,
-        on_progress=_progress,
-    )
-    del model_in
 
-    if params.sample_rate != orig_sr and stage_name == "separate" and on_stage is not None:
-        on_stage("resample_out", f"Resampling {params.sample_rate} Hz -> {orig_sr} Hz")
-    pred_orig = resample_stereo(
-        pred_model_sr,
-        params.sample_rate,
-        orig_sr,
-        target_len=orig_n,
-    )
-    del pred_model_sr
-    return pred_orig, chunks_total
+    pred_model_wav = tmp_dir / f"{stage_name}_pred_model.wav" if needs_resample else out_wav
+    peak = _scan_wav_peak(model_in_wav)
+    if peak <= 1e-8:
+        _progress(1, 1)
+        with sf.SoundFile(
+            str(pred_model_wav), "w", samplerate=params.sample_rate, channels=2, subtype="FLOAT"
+        ) as dst_fh:
+            rem = model_n
+            while rem > 0:
+                n_blk = min(_WAV_IO_BLOCK_FRAMES, rem)
+                dst_fh.write(np.zeros((n_blk, 2), dtype=np.float32))
+                rem -= n_blk
+    else:
+        with sf.SoundFile(str(model_in_wav), "r") as in_fh, sf.SoundFile(
+            str(pred_model_wav), "w", samplerate=params.sample_rate, channels=2, subtype="FLOAT"
+        ) as out_fh:
+            def _read_wav(src0: int, src1: int) -> np.ndarray:
+                in_fh.seek(src0)
+                return np.ascontiguousarray(
+                    in_fh.read(src1 - src0, dtype="float32", always_2d=True).T,
+                    dtype=np.float32,
+                )
+
+            def _write_wav(_dst0: int, _dst1: int, chunk_2n: np.ndarray) -> None:
+                out_fh.write(np.ascontiguousarray(chunk_2n.T, dtype=np.float32))
+
+            _run_mdx_onnx_stream(
+                model_n,
+                _read_wav,
+                _write_wav,
+                model_path,
+                params,
+                peak=peak,
+                overlap=overlap,
+                num_threads=num_threads,
+                on_progress=_progress,
+            )
+
+    if needs_resample:
+        model_in_wav.unlink(missing_ok=True)
+        if stage_name == "separate" and on_stage is not None:
+            on_stage("resample_out", f"Resampling {params.sample_rate} Hz -> {orig_sr} Hz")
+        _resample_wav_stereo_streaming(
+            pred_model_wav,
+            out_wav,
+            params.sample_rate,
+            orig_sr,
+            target_len=orig_n,
+        )
+        pred_model_wav.unlink(missing_ok=True)
+
+    return chunks_total
 
 
 def separate_audio(
@@ -501,37 +880,11 @@ def separate_audio(
             )
         dereverb_path = verify_model(resolved_dereverb_id, models_dir=models_dir)
 
-    orig_stereo, orig_sr = read_wav_stereo_2n(resolved, error_cls=SeparationError)
-    orig_n = orig_stereo.shape[1]
     input_file_size: int | None = None
     try:
         input_file_size = resolved.stat().st_size
     except OSError:
         input_file_size = None
-    input_stats = compute_audio_stats(orig_stereo, orig_sr, file_size_bytes=input_file_size)
-
-    primary_orig, chunks_processed = _run_mdx_pass(
-        orig_stereo,
-        orig_sr,
-        orig_n,
-        model_id,
-        model_path,
-        spec.mdx,
-        stage_name="separate",
-        overlap=overlap,
-        num_threads=num_threads,
-        on_stage=on_stage,
-        on_progress=on_progress,
-    )
-
-    if spec.mdx.primary_stem == "vocals":
-        vocals = primary_orig
-        instrumental = np.ascontiguousarray(orig_stereo - vocals, dtype=np.float32)
-    else:
-        instrumental = primary_orig
-        vocals = np.ascontiguousarray(orig_stereo - instrumental, dtype=np.float32)
-    del orig_stereo, primary_orig
-    gc.collect()
 
     work_path = Path(work_dir)
     work_path.mkdir(parents=True, exist_ok=True)
@@ -545,95 +898,150 @@ def separate_audio(
     vocals_wet_stats: AudioStats | None = None
     dereverb_chunks: int | None = None
 
-    # De-reverb before lead isolation so stereo reverb doesn't look like backing harmonies.
-    if dereverb_spec is not None and dereverb_path is not None and resolved_dereverb_id is not None:
-        assert dereverb_spec.mdx is not None
-        vocals_wet_path = work_path / "vocals_wet.wav"
-        sf.write(str(vocals_wet_path), vocals.T, orig_sr, subtype="FLOAT")
-        vocals_wet_stats = compute_audio_stats(
-            vocals, orig_sr, file_size_bytes=vocals_wet_path.stat().st_size
+    with tempfile.TemporaryDirectory(dir=work_path, prefix=".sep_tmp_") as tmp_name:
+        tmp_dir = Path(tmp_name)
+        norm_in_wav = tmp_dir / "input_stereo.wav"
+        input_stats, orig_sr, orig_n, created_norm = _scan_wav_to_stereo_and_stats(
+            resolved,
+            norm_in_wav,
+            file_size_bytes=input_file_size,
         )
+        orig_stereo_wav = norm_in_wav if created_norm else resolved
 
-        pred_orig, dereverb_chunks = _run_mdx_pass(
-            vocals,
+        primary_pred_wav = tmp_dir / "primary_pred.wav"
+        chunks_processed = _run_mdx_pass_wav(
+            orig_stereo_wav,
+            primary_pred_wav,
             orig_sr,
             orig_n,
-            resolved_dereverb_id,
-            dereverb_path,
-            dereverb_spec.mdx,
-            stage_name="dereverb",
+            model_id,
+            model_path,
+            spec.mdx,
+            tmp_dir=tmp_dir,
+            stage_name="separate",
             overlap=overlap,
             num_threads=num_threads,
             on_stage=on_stage,
             on_progress=on_progress,
         )
-        if dereverb_spec.mdx.primary_stem == "reverb":
-            vocals = np.ascontiguousarray(vocals - pred_orig, dtype=np.float32)
+
+        # Write instrumental.wav immediately after Pass 1 so it stays off RAM during dereverb/lead.
+        vocals_cur_wav = tmp_dir / "vocals_cur.wav"
+        if spec.mdx.primary_stem == "vocals":
+            os.replace(primary_pred_wav, vocals_cur_wav)
+            instrumental_stats = _subtract_wavs_streaming(
+                orig_stereo_wav, vocals_cur_wav, instrumental_path
+            )
         else:
-            vocals = pred_orig
-        del pred_orig
+            os.replace(primary_pred_wav, instrumental_path)
+            instrumental_stats = compute_wav_audio_stats(
+                instrumental_path, file_size_bytes=instrumental_path.stat().st_size
+            )
+            _subtract_wavs_streaming(orig_stereo_wav, instrumental_path, vocals_cur_wav)
+        if created_norm:
+            norm_in_wav.unlink(missing_ok=True)
         gc.collect()
 
-    if lead_spec is not None and lead_path is not None and lead_model_id is not None:
-        assert lead_spec.mdx is not None
-        pre_lead_stats = compute_audio_stats(vocals, orig_sr)
-        lead_pred, lead_chunks = _run_mdx_pass(
-            vocals,
-            orig_sr,
-            orig_n,
-            lead_model_id,
-            lead_path,
-            lead_spec.mdx,
-            stage_name="lead",
-            overlap=overlap,
-            num_threads=num_threads,
-            on_stage=on_stage,
-            on_progress=on_progress,
-        )
-        if lead_spec.mdx.primary_stem in ("vocals", "lead_vocals"):
-            lead_vocals = lead_pred
-            backing_vocals = np.ascontiguousarray(vocals - lead_vocals, dtype=np.float32)
-        else:
-            backing_vocals = lead_pred
-            lead_vocals = np.ascontiguousarray(vocals - backing_vocals, dtype=np.float32)
-        del lead_pred
+        # De-reverb before lead isolation so stereo reverb doesn't look like backing harmonies.
+        if dereverb_spec is not None and dereverb_path is not None and resolved_dereverb_id is not None:
+            assert dereverb_spec.mdx is not None
+            vocals_wet_path = work_path / "vocals_wet.wav"
+            shutil.copyfile(vocals_cur_wav, vocals_wet_path)
+            vocals_wet_stats = compute_wav_audio_stats(
+                vocals_wet_path, file_size_bytes=vocals_wet_path.stat().st_size
+            )
+            vocals_cur_wav.unlink(missing_ok=True)
 
-        post_lead_stats = compute_audio_stats(lead_vocals, orig_sr)
-        lead_collapsed = (
-            lead_fallback
-            and pre_lead_stats.active_ratio >= LEAD_MIN_PRE_ACTIVE_RATIO
-            and (
-                post_lead_stats.active_ratio < LEAD_MIN_ACTIVE_RETENTION * pre_lead_stats.active_ratio
-                or post_lead_stats.rms_dbfs < pre_lead_stats.rms_dbfs - LEAD_MAX_RMS_DROP_DB
+            derev_pred_wav = tmp_dir / "derev_pred.wav"
+            dereverb_chunks = _run_mdx_pass_wav(
+                vocals_wet_path,
+                derev_pred_wav,
+                orig_sr,
+                orig_n,
+                resolved_dereverb_id,
+                dereverb_path,
+                dereverb_spec.mdx,
+                tmp_dir=tmp_dir,
+                stage_name="dereverb",
+                overlap=overlap,
+                num_threads=num_threads,
+                on_stage=on_stage,
+                on_progress=on_progress,
             )
-        )
-        if lead_collapsed:
-            lead_fallback_reason = (
-                f"active vocals dropped {pre_lead_stats.active_ratio * 100.0:.0f}% -> "
-                f"{post_lead_stats.active_ratio * 100.0:.0f}% "
-                f"({post_lead_stats.rms_dbfs - pre_lead_stats.rms_dbfs:+.1f} dB); "
-                "kept full vocals (likely stereo-doubled lead)"
-            )
-            _emit_stage("lead_fallback", f"Lead isolation skipped: {lead_fallback_reason}")
-            del lead_vocals, backing_vocals
-        else:
-            del vocals
-            vocals_backing_path = work_path / "vocals_backing.wav"
-            sf.write(str(vocals_backing_path), backing_vocals.T, orig_sr, subtype="FLOAT")
-            vocals_backing_stats = compute_audio_stats(
-                backing_vocals, orig_sr, file_size_bytes=vocals_backing_path.stat().st_size
-            )
-            vocals = lead_vocals
-            del backing_vocals
-        gc.collect()
+            if dereverb_spec.mdx.primary_stem == "reverb":
+                _subtract_wavs_streaming(vocals_wet_path, derev_pred_wav, vocals_cur_wav)
+                derev_pred_wav.unlink(missing_ok=True)
+            else:
+                os.replace(derev_pred_wav, vocals_cur_wav)
+            gc.collect()
 
-    _emit_stage("write", "Writing 32-bit float WAV stems")
-    sf.write(str(vocals_path), vocals.T, orig_sr, subtype="FLOAT")
-    sf.write(str(instrumental_path), instrumental.T, orig_sr, subtype="FLOAT")
-    vocals_stats = compute_audio_stats(vocals, orig_sr, file_size_bytes=vocals_path.stat().st_size)
-    instrumental_stats = compute_audio_stats(
-        instrumental, orig_sr, file_size_bytes=instrumental_path.stat().st_size
-    )
+        if lead_spec is not None and lead_path is not None and lead_model_id is not None:
+            assert lead_spec.mdx is not None
+            pre_lead_stats = compute_wav_audio_stats(vocals_cur_wav)
+            lead_pred_wav = tmp_dir / "lead_pred.wav"
+            lead_chunks = _run_mdx_pass_wav(
+                vocals_cur_wav,
+                lead_pred_wav,
+                orig_sr,
+                orig_n,
+                lead_model_id,
+                lead_path,
+                lead_spec.mdx,
+                tmp_dir=tmp_dir,
+                stage_name="lead",
+                overlap=overlap,
+                num_threads=num_threads,
+                on_stage=on_stage,
+                on_progress=on_progress,
+            )
+            lead_cand_wav = tmp_dir / "lead_cand.wav"
+            if lead_spec.mdx.primary_stem in ("vocals", "lead_vocals"):
+                os.replace(lead_pred_wav, lead_cand_wav)
+                post_lead_stats = compute_wav_audio_stats(lead_cand_wav)
+                backing_is_lead_pred = False
+            else:
+                post_lead_stats = _subtract_wavs_streaming(
+                    vocals_cur_wav, lead_pred_wav, lead_cand_wav
+                )
+                backing_is_lead_pred = True
+
+            lead_collapsed = (
+                lead_fallback
+                and pre_lead_stats.active_ratio >= LEAD_MIN_PRE_ACTIVE_RATIO
+                and (
+                    post_lead_stats.active_ratio < LEAD_MIN_ACTIVE_RETENTION * pre_lead_stats.active_ratio
+                    or post_lead_stats.rms_dbfs < pre_lead_stats.rms_dbfs - LEAD_MAX_RMS_DROP_DB
+                )
+            )
+            if lead_collapsed:
+                lead_fallback_reason = (
+                    f"active vocals dropped {pre_lead_stats.active_ratio * 100.0:.0f}% -> "
+                    f"{post_lead_stats.active_ratio * 100.0:.0f}% "
+                    f"({post_lead_stats.rms_dbfs - pre_lead_stats.rms_dbfs:+.1f} dB); "
+                    "kept full vocals (likely stereo-doubled lead)"
+                )
+                _emit_stage("lead_fallback", f"Lead isolation skipped: {lead_fallback_reason}")
+                lead_cand_wav.unlink(missing_ok=True)
+                lead_pred_wav.unlink(missing_ok=True)
+            else:
+                vocals_backing_path = work_path / "vocals_backing.wav"
+                if backing_is_lead_pred:
+                    os.replace(lead_pred_wav, vocals_backing_path)
+                    vocals_backing_stats = compute_wav_audio_stats(
+                        vocals_backing_path, file_size_bytes=vocals_backing_path.stat().st_size
+                    )
+                else:
+                    vocals_backing_stats = _subtract_wavs_streaming(
+                        vocals_cur_wav, lead_cand_wav, vocals_backing_path
+                    )
+                os.replace(lead_cand_wav, vocals_cur_wav)
+            gc.collect()
+
+        _emit_stage("write", "Writing 32-bit float WAV stems")
+        os.replace(vocals_cur_wav, vocals_path)
+        vocals_stats = compute_wav_audio_stats(
+            vocals_path, file_size_bytes=vocals_path.stat().st_size
+        )
 
     return SeparationResult(
         vocals_path=vocals_path,

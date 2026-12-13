@@ -486,3 +486,32 @@ def test_analyze_vocals_cleans_f0_track_only_once(
     assert np.array_equal(f0_a, f0_b)
     assert np.array_equal(c_a, c_b)
     assert np.array_equal(v_a, v_b)
+
+
+def test_estimate_vocal_formants_local_snippet_parity_48k_and_44k(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import chimera_cover.pitch as pitch_mod
+
+    # Ensure full-array resample_poly is never invoked on the entire buffer.
+    orig_resample_poly = scipy.signal.resample_poly
+    for sr in (48_000, 44_100):
+        wav = _synth_formant_vowel(165.0, [730.0, 1_090.0, 2_440.0, 3_450.0], [70.0, 90.0, 120.0, 150.0], sr=sr)
+        # Include frames very near start (0.02s) and end (0.97s) as well as interior frames.
+        ts = np.arange(0.02, 0.98, 0.01)
+        voiced = np.ones(ts.size, dtype=bool)
+        f0 = np.full_like(ts, 165.0)
+
+        max_seen_len = 0
+
+        def _spy_resample(x, up, down, *args, **kwargs):
+            nonlocal max_seen_len
+            max_seen_len = max(max_seen_len, len(x))
+            return orig_resample_poly(x, up, down, *args, **kwargs)
+
+        with monkeypatch.context() as m:
+            m.setattr(pitch_mod.scipy.signal, "resample_poly", _spy_resample)
+            f3, f4 = estimate_vocal_formants(wav, sr, ts, f0, voiced)
+        assert f3 == pytest.approx(2_440.0, abs=150.0)
+        assert f4 == pytest.approx(3_450.0, abs=180.0)
+        assert max_seen_len < int(0.10 * sr)

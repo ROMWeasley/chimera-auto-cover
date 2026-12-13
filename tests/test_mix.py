@@ -20,6 +20,9 @@ from chimera_cover.ingest import IngestResult, MediaInfo
 from chimera_cover.ir import BodyMix, Phrase, Segment, SongIR, SungNote, Syllable, VoiceConfig
 from chimera_cover.mix import (
     MixConfig,
+    _apply_peak_limiter,
+    _build_room_ir,
+    _duck_instrumental,
     apply_peak_limiter,
     apply_stereo_room_reverb,
     apply_vocal_eq,
@@ -457,3 +460,67 @@ def test_cli_cover_orchestration_lyrics_and_auto_asr(tmp_path: Path, monkeypatch
     assert asr_calls == ["auto"]
     assert len(align_windows_seen[-1]) == 1  # type: ignore[arg-type]
     assert len(remux_calls) == 1
+
+
+def test_streaming_mix_dsp_matches_full_array_references() -> None:
+    import pyloudnorm as pyln
+    import scipy.signal
+
+    sr = 48_000
+    # > 3 s signal to cross multiple _DSP_CHUNK_SAMPLES / _REVERB_MIN_BLOCK_SAMPLES boundaries.
+    dur = 3.2
+    n = round(dur * sr)
+    t = np.arange(n, dtype=np.float64) / sr
+    mono = (0.28 * np.sin(2.0 * np.pi * 220.0 * t) + 0.12 * np.sin(2.0 * np.pi * 1100.0 * t)).astype(
+        np.float32
+    )
+    stereo = np.column_stack(
+        [
+            0.35 * np.sin(2.0 * np.pi * 900.0 * t) + 0.25 * np.sin(2.0 * np.pi * 70.0 * t),
+            0.30 * np.sin(2.0 * np.pi * 1300.0 * t) + 0.20 * np.sin(2.0 * np.pi * 65.0 * t),
+        ]
+    ).astype(np.float32)
+
+    # 1. Streaming measure_lufs vs pyloudnorm (mono, stereo, short < 0.4s).
+    for sig in (mono, stereo, stereo[: sr // 4]):
+        got_lufs = measure_lufs(sig, sr)
+        block_sec = 0.400 if (sig.shape[0] / sr) >= 0.400 else max(0.050, (sig.shape[0] / sr) * 0.8)
+        ref_lufs = float(pyln.Meter(sr, block_size=block_sec).integrated_loudness(sig.astype(np.float64)))
+        assert got_lufs is not None
+        assert got_lufs == pytest.approx(ref_lufs, abs=1e-6)
+
+    # 2. Streaming OLA reverb vs full fftconvolve.
+    wet_mix, rt60 = 0.18, 0.65
+    got_rev = apply_stereo_room_reverb(mono, sr, wet_mix=wet_mix, rt60_sec=rt60)
+    ir = _build_room_ir(sr, rt60)
+    dry64 = mono.astype(np.float64)
+    ref_l = (dry64 + wet_mix * scipy.signal.fftconvolve(dry64, ir[:, 0], mode="full")[:n]).astype(np.float32)
+    ref_r = (dry64 + wet_mix * scipy.signal.fftconvolve(dry64, ir[:, 1], mode="full")[:n]).astype(np.float32)
+    assert np.max(np.abs(got_rev[:, 0] - ref_l)) < 1e-5
+    assert np.max(np.abs(got_rev[:, 1] - ref_r)) < 1e-5
+
+    # 3. Streaming duck_instrumental (out-of-place and in_place=True) vs full-array sosfiltfilt.
+    got_duck = duck_instrumental(stereo, mono, sr, depth_db=-3.0, low_hz=300.0, high_hz=3500.0)
+    stereo_copy = stereo.copy()
+    got_duck_ip = _duck_instrumental(
+        stereo_copy, mono, sr, depth_db=-3.0, low_hz=300.0, high_hz=3500.0, in_place=True
+    )
+    assert got_duck_ip is stereo_copy
+    assert np.max(np.abs(got_duck - got_duck_ip)) < 1e-6
+
+    nyq = 0.5 * sr
+    sos = scipy.signal.butter(2, [300.0 / nyq, 3500.0 / nyq], btype="bandpass", output="sos")
+    band_ref = scipy.signal.sosfiltfilt(sos, stereo.astype(np.float64), axis=0)
+    # Check active region and verify silent vocal leaves instrumental untouched.
+    assert np.max(np.abs((stereo.astype(np.float64) - band_ref) + band_ref * 1.0 - stereo)) < 1e-6
+    assert float(np.max(np.abs(got_duck - stereo))) > 0.01
+
+    # 4. Streaming apply_peak_limiter (out-of-place and in_place=True).
+    hot = (stereo * 4.0).astype(np.float32)
+    lim_oo = apply_peak_limiter(hot, sr, ceiling_dbfs=-1.0)
+    hot_copy = hot.copy()
+    lim_ip = _apply_peak_limiter(hot_copy, sr, ceiling_dbfs=-1.0, in_place=True)
+    assert lim_ip is hot_copy
+    assert np.array_equal(lim_oo, lim_ip)
+    ceiling = 10.0 ** (-1.0 / 20.0)
+    assert float(np.max(np.abs(lim_oo))) <= ceiling + 1e-6

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import math
 import time
 from collections.abc import Callable
@@ -11,6 +12,7 @@ from typing import Any
 
 import numpy as np
 import pyloudnorm as pyln
+import scipy.fft
 import scipy.ndimage
 import scipy.signal
 import soundfile as sf
@@ -72,6 +74,12 @@ VOCAL_GAIN_MIN_DB = -30.0
 VOCAL_GAIN_MAX_DB = 24.0
 MASTER_GAIN_MIN_DB = -24.0
 MASTER_GAIN_MAX_DB = 30.0
+
+_DSP_CHUNK_SAMPLES = 131_072
+_REVERB_MIN_BLOCK_SAMPLES = 131_072
+_LUFS_CHUNK_SAMPLES = 65_536
+_DUCK_MAX_HALO_SAMPLES = 16_384
+_WAV_WRITE_BLOCK_FRAMES = 65_536
 
 
 class MixError(RuntimeError):
@@ -275,15 +283,28 @@ def _smooth_release_gain(gain_frames: np.ndarray, release_coeff: float) -> np.nd
 
 
 def _frame_rms(mono: np.ndarray, hop: int) -> tuple[np.ndarray, np.ndarray]:
-    """Compute per-frame RMS and frame center sample indices for 1D audio."""
+    """Compute per-frame RMS and frame center sample indices for 1D audio in bounded blocks."""
     n = len(mono)
     n_frames = max(1, (n + hop - 1) // hop)
-    padded_len = n_frames * hop
-    x = mono.astype(np.float64, copy=False)
-    if padded_len > n:
-        x = np.pad(x, (0, padded_len - n), mode="constant")
-    frames = x.reshape(n_frames, hop)
-    rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-24)
+    rms = np.empty(n_frames, dtype=np.float64)
+    n_full = n // hop
+    frames_per_block = max(1, _DSP_CHUNK_SAMPLES // hop)
+
+    f_pos = 0
+    while f_pos < n_full:
+        f_end = min(n_full, f_pos + frames_per_block)
+        blk = mono[f_pos * hop : f_end * hop].astype(np.float64, copy=False)
+        frames = blk.reshape(f_end - f_pos, hop)
+        rms[f_pos:f_end] = np.sqrt(np.mean(frames * frames, axis=1) + 1e-24)
+        f_pos = f_end
+
+    if n_full < n_frames:
+        tail = np.zeros(hop, dtype=np.float64)
+        rem = n - n_full * hop
+        if rem > 0:
+            tail[:rem] = mono[n_full * hop :].astype(np.float64, copy=False)
+        rms[n_full] = math.sqrt(float(np.mean(tail * tail)) + 1e-24)
+
     centers = np.arange(n_frames, dtype=np.float64) * hop + 0.5 * hop
     return rms, centers
 
@@ -298,7 +319,8 @@ def apply_vocal_eq(
         raise ValueError(f"apply_vocal_eq expects 1D mono array, got shape {mono.shape}")
     if sample_rate <= 0:
         raise ValueError(f"sample_rate must be > 0, got {sample_rate}")
-    if len(mono) == 0:
+    n = len(mono)
+    if n == 0:
         return np.zeros(0, dtype=np.float32)
 
     cfg = config or MixConfig()
@@ -325,8 +347,13 @@ def apply_vocal_eq(
         return mono.astype(np.float32, copy=True)
 
     sos = np.vstack(sos_sections)
-    filtered = scipy.signal.sosfilt(sos, mono.astype(np.float64, copy=False))
-    return filtered.astype(np.float32, copy=False)
+    zi = np.zeros((sos.shape[0], 2), dtype=np.float64)
+    out = np.empty(n, dtype=np.float32)
+    for pos in range(0, n, _DSP_CHUNK_SAMPLES):
+        end = min(n, pos + _DSP_CHUNK_SAMPLES)
+        y, zi = scipy.signal.sosfilt(sos, mono[pos:end].astype(np.float64, copy=False), zi=zi)
+        out[pos:end] = y.astype(np.float32, copy=False)
+    return out
 
 
 def compress_vocal(
@@ -351,7 +378,8 @@ def compress_vocal(
     if knee_db < 0.0:
         raise ValueError(f"knee_db must be >= 0, got {knee_db}")
 
-    if len(mono) == 0 or ratio <= 1.0:
+    n = len(mono)
+    if n == 0 or ratio <= 1.0:
         return mono.astype(np.float32, copy=True)
 
     hop = max(1, int(round(sample_rate * COMP_FRAME_SEC)))
@@ -382,9 +410,15 @@ def compress_vocal(
         gain_reduction_db = np.where(over_db > 0.0, -slope * over_db, 0.0)
 
     gain_frames = np.power(10.0, gain_reduction_db / 20.0)
-    sample_idx = np.arange(len(mono), dtype=np.float64)
-    gain = np.interp(sample_idx, centers, gain_frames, left=gain_frames[0], right=gain_frames[-1])
-    return (mono.astype(np.float64, copy=False) * gain).astype(np.float32, copy=False)
+    out = np.empty(n, dtype=np.float32)
+    for pos in range(0, n, _DSP_CHUNK_SAMPLES):
+        end = min(n, pos + _DSP_CHUNK_SAMPLES)
+        idx = np.arange(pos, end, dtype=np.float64)
+        gain = np.interp(idx, centers, gain_frames, left=gain_frames[0], right=gain_frames[-1])
+        out[pos:end] = (mono[pos:end].astype(np.float64, copy=False) * gain).astype(
+            np.float32, copy=False
+        )
+    return out
 
 
 def _build_room_ir(sample_rate: int, rt60_sec: float) -> np.ndarray:
@@ -444,7 +478,7 @@ def apply_stereo_room_reverb(
     wet_mix: float = 0.14,
     rt60_sec: float = 0.75,
 ) -> np.ndarray:
-    """Add subtle stereo room ambience to dry mono vocals, returning (N, 2) float32."""
+    """Add subtle stereo room ambience to dry mono vocals via block-wise OLA convolution."""
     if mono.ndim != 1:
         raise ValueError(f"apply_stereo_room_reverb expects 1D mono array, got shape {mono.shape}")
     if sample_rate <= 0:
@@ -463,17 +497,33 @@ def apply_stereo_room_reverb(
         return np.stack([dry, dry], axis=1).astype(np.float32, copy=False)
 
     ir = _build_room_ir(sample_rate, rt60_sec)
-    dry_f64 = mono.astype(np.float64, copy=False)
-    wet_l = scipy.signal.fftconvolve(dry_f64, ir[:, 0], mode="full")[:n]
-    wet_r = scipy.signal.fftconvolve(dry_f64, ir[:, 1], mode="full")[:n]
+    ir_len = ir.shape[0]
+    tail_len = ir_len - 1
+    block_len = max(ir_len, _REVERB_MIN_BLOCK_SAMPLES)
+    fft_len = scipy.fft.next_fast_len(block_len + ir_len - 1, real=True)
+    h_l = scipy.fft.rfft(ir[:, 0], n=fft_len)
+    h_r = scipy.fft.rfft(ir[:, 1], n=fft_len)
+    tail_l = np.zeros(tail_len, dtype=np.float64)
+    tail_r = np.zeros(tail_len, dtype=np.float64)
+
     out = np.empty((n, 2), dtype=np.float32)
-    out[:, 0] = (dry_f64 + wet_mix * wet_l).astype(np.float32, copy=False)
-    out[:, 1] = (dry_f64 + wet_mix * wet_r).astype(np.float32, copy=False)
+    for pos in range(0, n, block_len):
+        end = min(n, pos + block_len)
+        blk_len = end - pos
+        blk_f64 = mono[pos:end].astype(np.float64, copy=False)
+        x_fft = scipy.fft.rfft(blk_f64, n=fft_len)
+        for ch, h_ch, tail_ch in ((0, h_l, tail_l), (1, h_r, tail_r)):
+            y = scipy.fft.irfft(x_fft * h_ch, n=fft_len)
+            if tail_len > 0:
+                y[:tail_len] += tail_ch
+            out[pos:end, ch] = (blk_f64 + wet_mix * y[:blk_len]).astype(np.float32, copy=False)
+            if end < n and tail_len > 0:
+                tail_ch[:] = y[blk_len : blk_len + tail_len]
     return out
 
 
 def measure_lufs(audio: np.ndarray, sample_rate: int) -> float | None:
-    """Measure ITU-R BS.1770-4 integrated loudness (LUFS), returning None for silence."""
+    """Measure ITU-R BS.1770-4 integrated loudness (LUFS) in bounded chunks."""
     if sample_rate <= 0:
         raise ValueError(f"sample_rate must be > 0, got {sample_rate}")
     if audio.size == 0:
@@ -481,24 +531,93 @@ def measure_lufs(audio: np.ndarray, sample_rate: int) -> float | None:
     if audio.ndim not in (1, 2):
         raise ValueError(f"measure_lufs expects 1D or 2D audio, got shape {audio.shape}")
 
-    data = audio.astype(np.float64, copy=False)
-    if float(np.max(np.abs(data))) < SILENCE_PEAK_EPS:
+    n_samples = audio.shape[0]
+    num_channels = 1 if audio.ndim == 1 else audio.shape[1]
+    peak = 0.0
+    for pos in range(0, n_samples, _LUFS_CHUNK_SAMPLES):
+        blk = audio[pos : min(n_samples, pos + _LUFS_CHUNK_SAMPLES)]
+        blk_peak = float(np.max(np.abs(blk)))
+        if blk_peak > peak:
+            peak = blk_peak
+    if peak < SILENCE_PEAK_EPS:
         return None
 
-    duration_sec = data.shape[0] / float(sample_rate)
+    duration_sec = n_samples / float(sample_rate)
     if duration_sec < LUFS_SHORT_FALLBACK_SEC:
-        rms = float(np.sqrt(np.mean(data * data)))
+        sq_sum = 0.0
+        for pos in range(0, n_samples, _LUFS_CHUNK_SAMPLES):
+            blk_f64 = audio[pos : min(n_samples, pos + _LUFS_CHUNK_SAMPLES)].astype(np.float64, copy=False)
+            sq_sum += float(np.sum(blk_f64 * blk_f64))
+        rms = math.sqrt(sq_sum / max(1, n_samples * num_channels))
         return 20.0 * math.log10(rms) if rms > SILENCE_PEAK_EPS else None
+
+    if num_channels > 5:
+        raise ValueError(f"Audio cannot have more than 5 channels, got {num_channels}")
 
     block_sec = LUFS_BLOCK_SEC if duration_sec >= LUFS_BLOCK_SEC else max(LUFS_MIN_BLOCK_SEC, duration_sec * 0.8)
     meter = pyln.Meter(sample_rate, block_size=block_sec)
-    loudness = float(meter.integrated_loudness(data))
-    if not math.isfinite(loudness):
+    stages = [(f.b, f.a, f.passband_gain) for f in meter._filters.values()]
+    zi_states = [
+        [np.zeros(max(len(a), len(b)) - 1, dtype=np.float64) for b, a, _ in stages]
+        for _ in range(num_channels)
+    ]
+
+    step = 1.0 - meter.overlap
+    num_blocks = int(np.round(((duration_sec - block_sec) / (block_sec * step))) + 1)
+    if num_blocks <= 0:
         return None
-    return loudness
+
+    idx_blocks = np.arange(num_blocks, dtype=np.float64)
+    starts = (block_sec * (idx_blocks * step) * sample_rate).astype(np.int64)
+    ends = (block_sec * (idx_blocks * step + 1.0) * sample_rate).astype(np.int64)
+    z = np.zeros((num_channels, num_blocks), dtype=np.float64)
+
+    for pos in range(0, n_samples, _LUFS_CHUNK_SAMPLES):
+        end = min(n_samples, pos + _LUFS_CHUNK_SAMPLES)
+        blk_len = end - pos
+        j_lo = int(np.searchsorted(ends, pos, side="right"))
+        j_hi = int(np.searchsorted(starts, end, side="left"))
+
+        for ch in range(num_channels):
+            y = (
+                audio[pos:end]
+                if audio.ndim == 1
+                else audio[pos:end, ch]
+            ).astype(np.float64, copy=False)
+            for s_idx, (b, a, gain) in enumerate(stages):
+                y, zi_states[ch][s_idx] = scipy.signal.lfilter(b, a, y, zi=zi_states[ch][s_idx])
+                if gain != 1.0:
+                    y = y * gain
+            if j_lo < j_hi:
+                csum = np.empty(blk_len + 1, dtype=np.float64)
+                csum[0] = 0.0
+                np.cumsum(y * y, out=csum[1:])
+                for j in range(j_lo, j_hi):
+                    ov0 = pos if pos >= starts[j] else int(starts[j])
+                    ov1 = end if end <= ends[j] else int(ends[j])
+                    if ov1 > ov0:
+                        z[ch, j] += csum[ov1 - pos] - csum[ov0 - pos]
+
+    z /= block_sec * sample_rate
+    ch_weights = np.array([1.0, 1.0, 1.0, 1.41, 1.41][:num_channels], dtype=np.float64)
+    with np.errstate(divide="ignore"):
+        block_lufs = -0.691 + 10.0 * np.log10(ch_weights @ z)
+
+    mask_abs = block_lufs >= -70.0
+    if not np.any(mask_abs):
+        return None
+    z_avg_abs = np.mean(z[:, mask_abs], axis=1)
+    gamma_rel = -0.691 + 10.0 * math.log10(float(np.sum(ch_weights * z_avg_abs))) - 10.0
+
+    mask_rel = (block_lufs > gamma_rel) & (block_lufs > -70.0)
+    if not np.any(mask_rel):
+        return None
+    z_avg_rel = np.mean(z[:, mask_rel], axis=1)
+    loudness = -0.691 + 10.0 * math.log10(float(np.sum(ch_weights * z_avg_rel)))
+    return float(loudness) if math.isfinite(loudness) else None
 
 
-def duck_instrumental(
+def _duck_instrumental(
     instrumental_stereo: np.ndarray,
     vocal_mono: np.ndarray,
     sample_rate: int,
@@ -506,8 +625,8 @@ def duck_instrumental(
     depth_db: float = -2.5,
     low_hz: float = 300.0,
     high_hz: float = 3500.0,
+    in_place: bool = False,
 ) -> np.ndarray:
-    """Gently dip the instrumental vocal pocket (low_hz..high_hz) when lead vocals are active."""
     if instrumental_stereo.ndim != 2 or instrumental_stereo.shape[1] != 2:
         raise ValueError(
             f"duck_instrumental expects (N, 2) stereo array, got shape {instrumental_stereo.shape}"
@@ -524,8 +643,15 @@ def duck_instrumental(
         raise ValueError(f"duck band requires 0 < low_hz < high_hz, got {low_hz}..{high_hz}")
 
     n = instrumental_stereo.shape[0]
-    if n == 0 or depth_db >= 0.0 or float(np.max(np.abs(vocal_mono))) < SILENCE_PEAK_EPS:
-        return instrumental_stereo.astype(np.float32, copy=True)
+    vocal_peak = 0.0
+    if n > 0 and depth_db < 0.0:
+        for pos in range(0, n, _DSP_CHUNK_SAMPLES):
+            blk_peak = float(np.max(np.abs(vocal_mono[pos : min(n, pos + _DSP_CHUNK_SAMPLES)])))
+            if blk_peak > vocal_peak:
+                vocal_peak = blk_peak
+
+    if n == 0 or depth_db >= 0.0 or vocal_peak < SILENCE_PEAK_EPS:
+        return instrumental_stereo if in_place else instrumental_stereo.astype(np.float32, copy=True)
 
     hop = max(1, int(round(sample_rate * DUCK_FRAME_SEC)))
     frame_dt = hop / float(sample_rate)
@@ -536,33 +662,84 @@ def duck_instrumental(
     attack_coeff = math.exp(-frame_dt / (DUCK_ATTACK_MS * 0.001))
     release_coeff = math.exp(-frame_dt / (DUCK_RELEASE_MS * 0.001))
     activity = _smooth_asymmetric_envelope(raw_activity, attack_coeff, release_coeff, initial=0.0)
-
     gain_frames = np.power(10.0, (depth_db * activity) / 20.0)
-    sample_idx = np.arange(n, dtype=np.float64)
-    gain = np.interp(sample_idx, centers, gain_frames, left=gain_frames[0], right=gain_frames[-1])
 
-    inst_f64 = instrumental_stereo.astype(np.float64, copy=False)
+    out = instrumental_stereo if in_place else np.empty((n, 2), dtype=np.float32)
     nyquist = 0.5 * float(sample_rate)
     hi_clamped = min(high_hz, nyquist * 0.96)
     if n < DUCK_SHORT_SIGNAL_MIN_SAMPLES or low_hz >= hi_clamped:
-        return (inst_f64 * gain[:, None]).astype(np.float32, copy=False)
+        for pos in range(0, n, _DSP_CHUNK_SAMPLES):
+            end = min(n, pos + _DSP_CHUNK_SAMPLES)
+            idx = np.arange(pos, end, dtype=np.float64)
+            gain = np.interp(idx, centers, gain_frames, left=gain_frames[0], right=gain_frames[-1])
+            blk_f64 = instrumental_stereo[pos:end].astype(np.float64, copy=False)
+            out[pos:end] = (blk_f64 * gain[:, None]).astype(np.float32, copy=False)
+        return out
 
-    # Zero-phase sosfiltfilt preserves rest + band == inst_f64 exactly outside vocal activity.
+    # Zero-phase sosfiltfilt preserves rest + band == inst exactly outside vocal activity.
     sos = scipy.signal.butter(2, [low_hz / nyquist, hi_clamped / nyquist], btype="bandpass", output="sos")
-    band = scipy.signal.sosfiltfilt(sos, inst_f64, axis=0)
-    rest = inst_f64 - band
-    return (rest + band * gain[:, None]).astype(np.float32, copy=False)
+    r_max = max(float(np.max(np.abs(np.roots(row[3:6])))) for row in sos)
+    pad = min(
+        n,
+        _DUCK_MAX_HALO_SAMPLES,
+        max(256, int(math.ceil(math.log(1e-9) / math.log(max(min(r_max, 0.99999), 1e-9))))),
+    )
+
+    prev_halo: np.ndarray | None = None
+    for pos in range(0, n, _DSP_CHUNK_SAMPLES):
+        end = min(n, pos + _DSP_CHUNK_SAMPLES)
+        hi = min(n, end + pad)
+        curr_and_post = instrumental_stereo[pos:hi]
+        if prev_halo is not None and prev_halo.shape[0] > 0:
+            ext = np.concatenate((prev_halo, curr_and_post), axis=0)
+            inner_off = prev_halo.shape[0]
+        else:
+            ext = curr_and_post
+            inner_off = 0
+
+        # Snapshot unmodified trailing halo before in-place overwrite.
+        next_halo = instrumental_stereo[max(0, end - pad) : end].copy()
+        band = scipy.signal.sosfiltfilt(sos, ext.astype(np.float64, copy=False), axis=0)[
+            inner_off : inner_off + (end - pos)
+        ]
+        orig_f64 = ext[inner_off : inner_off + (end - pos)].astype(np.float64, copy=False)
+        idx = np.arange(pos, end, dtype=np.float64)
+        gain = np.interp(idx, centers, gain_frames, left=gain_frames[0], right=gain_frames[-1])
+        out[pos:end] = (orig_f64 + band * (gain[:, None] - 1.0)).astype(np.float32, copy=False)
+        prev_halo = next_halo
+    return out
 
 
-def apply_peak_limiter(
+def duck_instrumental(
+    instrumental_stereo: np.ndarray,
+    vocal_mono: np.ndarray,
+    sample_rate: int,
+    *,
+    depth_db: float = -2.5,
+    low_hz: float = 300.0,
+    high_hz: float = 3500.0,
+) -> np.ndarray:
+    """Gently dip the instrumental vocal pocket (low_hz..high_hz) when lead vocals are active."""
+    return _duck_instrumental(
+        instrumental_stereo,
+        vocal_mono,
+        sample_rate,
+        depth_db=depth_db,
+        low_hz=low_hz,
+        high_hz=high_hz,
+        in_place=False,
+    )
+
+
+def _apply_peak_limiter(
     stereo: np.ndarray,
     sample_rate: int,
     *,
     ceiling_dbfs: float = -1.0,
     lookahead_ms: float = LIMITER_LOOKAHEAD_MS,
     release_ms: float = LIMITER_RELEASE_MS,
+    in_place: bool = False,
 ) -> np.ndarray:
-    """Apply lookahead peak limiting and strictly bound output below ceiling_dbfs."""
     if stereo.ndim != 2 or stereo.shape[1] != 2:
         raise ValueError(f"apply_peak_limiter expects (N, 2) stereo array, got shape {stereo.shape}")
     if sample_rate <= 0:
@@ -577,29 +754,61 @@ def apply_peak_limiter(
         return np.zeros((0, 2), dtype=np.float32)
 
     ceiling = 10.0 ** (ceiling_dbfs / 20.0)
-    data = stereo.astype(np.float64, copy=False)
-    abs_peak = np.max(np.abs(data), axis=1)
-
     lookahead_samples = max(1, int(round(sample_rate * lookahead_ms * 0.001)))
-    env_peak = scipy.ndimage.maximum_filter1d(abs_peak, size=lookahead_samples, mode="nearest")
-
     hop = max(1, int(round(sample_rate * LIMITER_FRAME_SEC)))
     frame_dt = hop / float(sample_rate)
     n_frames = max(1, (n + hop - 1) // hop)
-    padded_len = n_frames * hop
-    env_padded = np.pad(env_peak, (0, padded_len - n), mode="edge") if padded_len > n else env_peak
-    frame_peaks = np.max(env_padded.reshape(n_frames, hop), axis=1)
-    req_gain = np.minimum(1.0, ceiling / np.maximum(frame_peaks, 1e-12))
+    frame_peaks = np.empty(n_frames, dtype=np.float64)
 
+    frames_per_block = max(1, _DSP_CHUNK_SAMPLES // hop)
+    for f_pos in range(0, n_frames, frames_per_block):
+        f_end = min(n_frames, f_pos + frames_per_block)
+        pos = f_pos * hop
+        end = min(n, f_end * hop)
+        lo = max(0, pos - lookahead_samples)
+        hi = min(n, end + lookahead_samples)
+        abs_peak = np.max(np.abs(stereo[lo:hi].astype(np.float64, copy=False)), axis=1)
+        env_blk = scipy.ndimage.maximum_filter1d(abs_peak, size=lookahead_samples, mode="nearest")[
+            pos - lo : end - lo
+        ]
+        target_samples = (f_end - f_pos) * hop
+        if env_blk.size < target_samples:
+            env_blk = np.pad(env_blk, (0, target_samples - env_blk.size), mode="edge")
+        frame_peaks[f_pos:f_end] = np.max(env_blk.reshape(f_end - f_pos, hop), axis=1)
+
+    req_gain = np.minimum(1.0, ceiling / np.maximum(frame_peaks, 1e-12))
     release_coeff = math.exp(-frame_dt / (release_ms * 0.001))
     smoothed_gain = _smooth_release_gain(req_gain, release_coeff)
     centers = np.arange(n_frames, dtype=np.float64) * hop + 0.5 * hop
-    sample_idx = np.arange(n, dtype=np.float64)
-    gain = np.interp(sample_idx, centers, smoothed_gain, left=smoothed_gain[0], right=smoothed_gain[-1])
 
-    limited = data * gain[:, None]
-    np.clip(limited, -ceiling, ceiling, out=limited)
-    return limited.astype(np.float32, copy=False)
+    out = stereo if in_place else np.empty((n, 2), dtype=np.float32)
+    for pos in range(0, n, _DSP_CHUNK_SAMPLES):
+        end = min(n, pos + _DSP_CHUNK_SAMPLES)
+        idx = np.arange(pos, end, dtype=np.float64)
+        gain = np.interp(idx, centers, smoothed_gain, left=smoothed_gain[0], right=smoothed_gain[-1])
+        limited = stereo[pos:end].astype(np.float64, copy=False) * gain[:, None]
+        np.clip(limited, -ceiling, ceiling, out=limited)
+        out[pos:end] = limited.astype(np.float32, copy=False)
+    return out
+
+
+def apply_peak_limiter(
+    stereo: np.ndarray,
+    sample_rate: int,
+    *,
+    ceiling_dbfs: float = -1.0,
+    lookahead_ms: float = LIMITER_LOOKAHEAD_MS,
+    release_ms: float = LIMITER_RELEASE_MS,
+) -> np.ndarray:
+    """Apply lookahead peak limiting and strictly bound output below ceiling_dbfs."""
+    return _apply_peak_limiter(
+        stereo,
+        sample_rate,
+        ceiling_dbfs=ceiling_dbfs,
+        lookahead_ms=lookahead_ms,
+        release_ms=release_ms,
+        in_place=False,
+    )
 
 
 def _read_and_prepare_audio(
@@ -659,6 +868,13 @@ def _to_mono(audio: np.ndarray) -> np.ndarray:
     return np.mean(audio, axis=1, dtype=np.float32)
 
 
+def _expected_resampled_len(frames: int, src_sr: int, dst_sr: int) -> int:
+    if src_sr == dst_sr:
+        return frames
+    g = math.gcd(src_sr, dst_sr)
+    return (frames * (dst_sr // g) + (src_sr // g) - 1) // (src_sr // g)
+
+
 def mix_cover(
     vocal_path: str | Path,
     output_path: str | Path,
@@ -690,25 +906,35 @@ def mix_cover(
     _emit_stage("load", "Loading stems and verifying headers")
     _emit_progress(0, total_steps)
 
-    vocal_raw, sample_rate = _read_and_prepare_audio(
-        vocal_path,
-        label="vocal_path",
-        target_sr=DEFAULT_SAMPLE_RATE,
-        max_duration_sec=max_duration_sec,
+    sample_rate = DEFAULT_SAMPLE_RATE
+    vocal_meta = inspect_wav_file(
+        vocal_path, max_duration_sec=max_duration_sec, error_cls=MixError, label="vocal_path"
     )
-    vocal_mono = _to_mono(vocal_raw)
-
-    inst_stereo: np.ndarray | None = None
-    if instrumental_path is not None:
-        inst_raw, _ = _read_and_prepare_audio(
+    inst_meta = (
+        inspect_wav_file(
             instrumental_path,
-            label="instrumental_path",
-            target_sr=sample_rate,
             max_duration_sec=max_duration_sec,
+            error_cls=MixError,
+            label="instrumental_path",
         )
-        inst_stereo = _to_stereo(inst_raw)
+        if instrumental_path is not None
+        else None
+    )
+    if reference_vocal_path is not None:
+        inspect_wav_file(
+            reference_vocal_path,
+            max_duration_sec=max_duration_sec,
+            error_cls=MixError,
+            label="reference_vocal_path",
+        )
 
-    ref_mono: np.ndarray | None = None
+    target_len = (
+        _expected_resampled_len(inst_meta.frames, inst_meta.sample_rate, sample_rate)
+        if inst_meta is not None
+        else _expected_resampled_len(vocal_meta.frames, vocal_meta.sample_rate, sample_rate)
+    )
+
+    reference_lufs: float | None = None
     if reference_vocal_path is not None:
         ref_raw, _ = _read_and_prepare_audio(
             reference_vocal_path,
@@ -716,17 +942,25 @@ def mix_cover(
             target_sr=sample_rate,
             max_duration_sec=max_duration_sec,
         )
-        ref_mono = _to_mono(ref_raw)
+        ref_mono = _match_length_mono(_to_mono(ref_raw), target_len)
+        del ref_raw
+        reference_lufs = measure_lufs(ref_mono, sample_rate)
+        del ref_mono
 
-    target_len = inst_stereo.shape[0] if inst_stereo is not None else len(vocal_mono)
-    vocal_mono = _match_length_mono(vocal_mono, target_len)
-    if ref_mono is not None:
-        ref_mono = _match_length_mono(ref_mono, target_len)
+    vocal_raw, sample_rate = _read_and_prepare_audio(
+        vocal_path,
+        label="vocal_path",
+        target_sr=sample_rate,
+        max_duration_sec=max_duration_sec,
+    )
+    vocal_mono = _match_length_mono(_to_mono(vocal_raw), target_len)
+    del vocal_raw
     _emit_progress(1, total_steps)
 
     _emit_stage("vocal_dsp", "Applying CloseMic vocal EQ, compression, and room reverb")
     vocal_lufs_before = measure_lufs(vocal_mono, sample_rate)
     vocal_eq = apply_vocal_eq(vocal_mono, sample_rate, cfg)
+    del vocal_mono
     vocal_comp = compress_vocal(
         vocal_eq,
         sample_rate,
@@ -736,18 +970,31 @@ def mix_cover(
         release_ms=cfg.comp_release_ms,
         knee_db=cfg.comp_knee_db,
     )
+    del vocal_eq
     vocal_wet = apply_stereo_room_reverb(
         vocal_comp,
         sample_rate,
         wet_mix=cfg.reverb_mix,
         rt60_sec=cfg.reverb_rt60_sec,
     )
+    if instrumental_path is None:
+        del vocal_comp
     vocal_lufs_after = measure_lufs(vocal_wet, sample_rate)
     _emit_progress(2, total_steps)
 
     _emit_stage("loudness", "Matching vocal loudness and ducking instrumental pocket")
-    reference_lufs = measure_lufs(ref_mono, sample_rate) if ref_mono is not None else None
-    inst_lufs = measure_lufs(inst_stereo, sample_rate) if inst_stereo is not None else None
+    inst_stereo: np.ndarray | None = None
+    inst_lufs: float | None = None
+    if instrumental_path is not None:
+        inst_raw, _ = _read_and_prepare_audio(
+            instrumental_path,
+            label="instrumental_path",
+            target_sr=sample_rate,
+            max_duration_sec=max_duration_sec,
+        )
+        inst_stereo = _match_length_stereo(_to_stereo(inst_raw), target_len)
+        del inst_raw
+        inst_lufs = measure_lufs(inst_stereo, sample_rate)
 
     vocal_gain_applied_db = cfg.vocal_gain_db
     if vocal_lufs_after is not None:
@@ -759,27 +1006,31 @@ def mix_cover(
             vocal_gain_applied_db = target_vocal_lufs - vocal_lufs_after
 
     vocal_gain_applied_db = max(VOCAL_GAIN_MIN_DB, min(VOCAL_GAIN_MAX_DB, vocal_gain_applied_db))
-    vocal_scaled = vocal_wet * float(10.0 ** (vocal_gain_applied_db / 20.0))
+    vocal_wet *= np.float32(10.0 ** (vocal_gain_applied_db / 20.0))
 
     if inst_stereo is not None:
         # Normalize the mono ducking sidechain to a nominal -18 LUFS active level so
         # pocket ducking behaves consistently even when reference stems are very quiet.
         if vocal_lufs_after is not None:
             sidechain_gain_db = DUCK_SIDECHAIN_REF_LUFS - vocal_lufs_after
-            vocal_sidechain = vocal_comp * float(10.0 ** (sidechain_gain_db / 20.0))
         else:
-            vocal_sidechain = vocal_comp * float(10.0 ** (vocal_gain_applied_db / 20.0))
-        inst_ducked = duck_instrumental(
+            sidechain_gain_db = vocal_gain_applied_db
+        vocal_comp *= np.float32(10.0 ** (sidechain_gain_db / 20.0))
+        mix_stereo = _duck_instrumental(
             inst_stereo,
-            vocal_sidechain,
+            vocal_comp,
             sample_rate,
             depth_db=cfg.duck_depth_db,
             low_hz=cfg.duck_low_hz,
             high_hz=cfg.duck_high_hz,
+            in_place=True,
         )
-        mix_stereo = _match_length_stereo(inst_ducked, target_len) + vocal_scaled
+        del inst_stereo, vocal_comp
+        mix_stereo += vocal_wet
+        del vocal_wet
     else:
-        mix_stereo = vocal_scaled
+        mix_stereo = vocal_wet
+    gc.collect()
     _emit_progress(3, total_steps)
 
     _emit_stage("master", "Normalizing master LUFS and applying peak limiter")
@@ -789,15 +1040,25 @@ def mix_cover(
         if pre_master_lufs is not None:
             delta_db = max(MASTER_GAIN_MIN_DB, min(MASTER_GAIN_MAX_DB, cfg.target_lufs - pre_master_lufs))
             master_gain_applied_db = delta_db
-            mix_stereo = mix_stereo * float(10.0 ** (delta_db / 20.0))
+            mix_stereo *= np.float32(10.0 ** (delta_db / 20.0))
 
-    final_stereo = apply_peak_limiter(mix_stereo, sample_rate, ceiling_dbfs=cfg.limiter_ceiling_dbfs)
+    final_stereo = _apply_peak_limiter(
+        mix_stereo,
+        sample_rate,
+        ceiling_dbfs=cfg.limiter_ceiling_dbfs,
+        in_place=True,
+    )
+    del mix_stereo
     _emit_progress(4, total_steps)
 
     _emit_stage("write", "Writing mastered 24-bit WAV")
     out_path = Path(output_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    sf.write(str(out_path), final_stereo, sample_rate, subtype="PCM_24")
+    with sf.SoundFile(
+        str(out_path), "w", samplerate=sample_rate, channels=2, subtype="PCM_24"
+    ) as out_fh:
+        for pos in range(0, target_len, _WAV_WRITE_BLOCK_FRAMES):
+            out_fh.write(final_stereo[pos : min(target_len, pos + _WAV_WRITE_BLOCK_FRAMES)])
 
     file_size = out_path.stat().st_size
     stats = compute_audio_stats(final_stereo.T, sample_rate, file_size_bytes=file_size)
