@@ -8,8 +8,10 @@ import sys
 from chimera_cover import __version__
 from chimera_cover.align import AlignmentError
 from chimera_cover.analyze import AnalysisError
+from chimera_cover.diagnose import DiagnoseError
 from chimera_cover.cli._common import common_flags_parser
 from chimera_cover.cli.cover import handle_cover, register_cover_subparser
+from chimera_cover.cli.diagnose import handle_diagnose, register_diagnose_subparser
 from chimera_cover.cli.media import handle_ingest, handle_models, handle_probe, register_media_subparsers
 from chimera_cover.cli.render import (
     handle_mix,
@@ -49,6 +51,7 @@ def build_parser() -> argparse.ArgumentParser:
     register_stage_subparsers(sub, common)
     register_render_subparsers(sub, common)
     register_cover_subparser(sub, common)
+    register_diagnose_subparser(sub, common)
     return parser
 
 
@@ -73,6 +76,7 @@ def main(argv: list[str] | None = None) -> int:
         "render-song": handle_render_song,
         "mix": handle_mix,
         "cover": handle_cover,
+        "diagnose": handle_diagnose,
     }
 
     try:
@@ -92,6 +96,7 @@ def main(argv: list[str] | None = None) -> int:
         PhoneticsError,
         PlanError,
         PipelineError,
+        DiagnoseError,
         RenderError,
         MixError,
         ValueError,
