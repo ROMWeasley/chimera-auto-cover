@@ -8,6 +8,7 @@ use crate::{TELE_HOP, TELE_SCOPE, TELE_VERSION};
 /// Records `CHTL` v1 vocal-tract telemetry snapshots at a fixed sample hop.
 pub(crate) struct TelemetryWriter {
     sample_rate: u32,
+    clock_offset_sec: f64,
     snapshot: VoiceTelemetry,
     samples_f32: Vec<f32>,
     frame_count: u32,
@@ -16,9 +17,10 @@ pub(crate) struct TelemetryWriter {
 }
 
 impl TelemetryWriter {
-    pub(crate) fn start(voice: &mut HumanVoice, sample_rate: u32) -> Self {
+    pub(crate) fn start(voice: &mut HumanVoice, sample_rate: u32, clock_offset_sec: f64) -> Self {
         let mut writer = Self {
             sample_rate,
+            clock_offset_sec,
             snapshot: VoiceTelemetry::default(),
             samples_f32: Vec::new(),
             frame_count: 0,
@@ -58,7 +60,7 @@ impl TelemetryWriter {
             s.noise_level,
             s.noise_node as f64,
             s.gate,
-            s.clock,
+            (s.clock - self.clock_offset_sec).max(0.0),
         ];
         self.samples_f32.extend(scalars.into_iter().map(|v| v as f32));
         for slice in [&s.artic, &s.ph_areas, &s.or_areas, &s.pressure_rms, &s.flow] {

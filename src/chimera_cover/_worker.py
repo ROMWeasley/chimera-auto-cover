@@ -356,6 +356,9 @@ def _execute_worker_stage(
             reference_vocal_path=(
                 Path(payload["reference_vocals_wav"]) if payload.get("reference_vocals_wav") else None
             ),
+            backing_vocal_path=(
+                Path(payload["backing_vocals_wav"]) if payload.get("backing_vocals_wav") else None
+            ),
             config=MixConfig(**dict(payload["config"])),
             on_stage=on_stage,
             on_progress=mix_progress,

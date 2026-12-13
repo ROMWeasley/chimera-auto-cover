@@ -709,6 +709,7 @@ def build_song_ir(
             next_acoustic_start = analysis.duration_sec
             tail_clearance = 0.0
 
+        phrase_word_ends: list[float] = []
         for w_idx, (word, syls) in enumerate(word_syllables):
             is_last_word = w_idx == len(word_syllables) - 1
             word_core_end = min(analysis.duration_sec, word.end_sec)
@@ -718,6 +719,7 @@ def build_song_ir(
                 if total_slot_dur < MIN_WORD_SLOT_SEC:
                     total_slot_dur = max(MIN_WORD_SLOT_SEC, word_core_end - cursor)
                 core_dur = min(total_slot_dur, max(MIN_WORD_SLOT_SEC, word_core_end - cursor))
+                phrase_word_ends.append(word.end_sec)
             else:
                 max_tail_end = (
                     analysis.duration_sec
@@ -731,6 +733,7 @@ def build_song_ir(
                 )
                 core_dur = max(MIN_WORD_SLOT_SEC, word_core_end - cursor)
                 total_slot_dur = max(core_dur, extended_end - cursor)
+                phrase_word_ends.append(max(word.end_sec, extended_end))
 
             # Allocate multi-syllable durations inside the aligned word core before appending any trailing gap.
             weights = syllable_duration_weights(syls, is_phrase_final=is_last_word)
@@ -772,9 +775,13 @@ def build_song_ir(
             notes[-1].syl.phrase_end = True
             phrases.append(Phrase(t0_sec=t0_sec, vibrato_cents=0.0, notes=notes))
             prev_phrase_end = cursor
-            for word, _ in word_syllables:
+            for (word, _), span_end_sec in zip(word_syllables, phrase_word_ends, strict=True):
                 word_spans.append(
-                    WordSpan(text=word.text, start_sec=round(word.start_sec, 4), end_sec=round(word.end_sec, 4))
+                    WordSpan(
+                        text=word.text,
+                        start_sec=round(word.start_sec, 4),
+                        end_sec=round(span_end_sec, 4),
+                    )
                 )
 
     est_bpm, est_downbeat = estimate_tempo(analysis, alignment)

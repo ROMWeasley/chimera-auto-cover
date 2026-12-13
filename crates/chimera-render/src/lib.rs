@@ -276,7 +276,8 @@ where
         voice.render(&mut discard);
     }
 
-    let mut tele = record_tele.then(|| TelemetryWriter::start(&mut voice, req.sample_rate));
+    let mut tele =
+        record_tele.then(|| TelemetryWriter::start(&mut voice, req.sample_rate, pre_roll_sec));
     let mut samples = vec![0.0f32; total_samples];
 
     let mut pos = 0usize;
@@ -434,6 +435,9 @@ mod tests {
         let frame_len = u32::from_le_bytes(tele[20..24].try_into().unwrap()) as usize;
         assert_eq!(frames, 1 + expected_samples / TELE_HOP);
         assert_eq!(tele.len(), 48 + 4 * frames * frame_len);
+        // Phrase 0 starts at t0_sec=0.0 (0.5 s pre-roll), so telemetry clock must still start at 0.0.
+        let frame0_clock = f32::from_le_bytes(tele[48 + 10 * 4..48 + 11 * 4].try_into().unwrap());
+        assert!(frame0_clock.abs() < 1e-4, "expected frame 0 clock ~0.0, got {frame0_clock}");
 
         let rtf = duration_sec / elapsed;
         eprintln!(

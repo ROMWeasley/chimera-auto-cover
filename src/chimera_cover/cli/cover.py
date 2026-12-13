@@ -89,7 +89,7 @@ def register_cover_subparser(
         help=f"VAD model ID for ASR chunking ('auto' uses {DEFAULT_VAD_MODEL} if installed, 'none' disables)",
     )
     cover_p.add_argument("--models-dir", type=Path, default=None, help="Override local model cache directory")
-    cover_p.add_argument("--tele", action="store_true", help="Also export CHIMERA .tele motion telemetry")
+    cover_p.add_argument("--no-tele", action="store_true", help="Disable CHIMERA .tele motion telemetry export")
     cover_p.add_argument("--threads", type=int, default=2, help="CPU intra-op threads (1-4)")
     cover_p.add_argument("--no-cache", action="store_true", help="Ignore cached stage artifacts and re-run all stages")
     cover_p.add_argument(
@@ -305,7 +305,7 @@ def cover_config_from_args(args: argparse.Namespace) -> CoverConfig:
         plan=plan_cfg,
         remix=remix_cfg,
         models_dir=args.models_dir,
-        tele=bool(args.tele),
+        tele=not bool(args.no_tele),
     )
     return CoverConfig(prepare=prep_cfg, synthesize=synth_cfg)
 

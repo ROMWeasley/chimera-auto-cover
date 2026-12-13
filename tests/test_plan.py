@@ -617,6 +617,8 @@ def test_pre_gap_multisyllable_splitting_and_voiced_tail_extension() -> None:
     assert p0_end > 0.85
     assert p0_end <= 1.50 - PHRASE_TAIL_CLEARANCE_SEC + 1e-3
     assert p1.t0_sec >= p0_end
+    assert res.song_ir.words[1].end_sec == pytest.approx(p0_end, abs=1e-3)
+    assert res.song_ir.words[1].end_sec > 0.85
 
 
 def test_melisma_splitting_on_sustained_vocalization_and_render(tmp_path: Path) -> None:

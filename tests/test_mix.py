@@ -463,8 +463,10 @@ def test_cli_cover_orchestration_lyrics_and_auto_asr(tmp_path: Path, monkeypatch
         ),
     )
 
-    def _fake_render(ir: SongIR, out_wav: Path, **_: object) -> Path:
+    def _fake_render(ir: SongIR, out_wav: Path, *, tele_path: Path | None = None, **_: object) -> Path:
         sf.write(str(out_wav), _sine(220.0, 0.5, sr=sr, amp=0.2), sr, subtype="FLOAT")
+        if tele_path is not None:
+            Path(tele_path).write_bytes(b"CHTL")
         return Path(out_wav)
 
     remux_calls: list[Path] = []
@@ -557,3 +559,56 @@ def test_streaming_mix_dsp_matches_full_array_references() -> None:
     assert np.array_equal(lim_oo, lim_ip)
     ceiling = 10.0 ** (-1.0 / 20.0)
     assert float(np.max(np.abs(lim_oo))) <= ceiling + 1e-6
+
+
+def test_stereo_reference_lufs_and_backing_mix(tmp_path: Path) -> None:
+    sr = 48_000
+    n = sr
+    t = np.arange(n, dtype=np.float32) / sr
+    vocal = (0.25 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+    ref_stereo = np.stack([vocal, vocal], axis=1)
+    inst = (0.10 * np.sin(2.0 * np.pi * 110.0 * t)).astype(np.float32)
+    inst_stereo = np.stack([inst, inst], axis=1)
+    backing = (0.15 * np.sin(2.0 * np.pi * 330.0 * t)).astype(np.float32)
+    backing_stereo = np.stack([backing, backing], axis=1)
+
+    vocal_wav = tmp_path / "vocal.wav"
+    ref_wav = tmp_path / "ref.wav"
+    inst_wav = tmp_path / "inst.wav"
+    backing_wav = tmp_path / "backing.wav"
+    sf.write(str(vocal_wav), vocal, sr, subtype="PCM_24")
+    sf.write(str(ref_wav), ref_stereo, sr, subtype="PCM_24")
+    sf.write(str(inst_wav), inst_stereo, sr, subtype="PCM_24")
+    sf.write(str(backing_wav), backing_stereo, sr, subtype="PCM_24")
+
+    # Stereo reference_lufs must match stereo vocal_wet without -3.01 LU mono bias.
+    res_no_back = mix_cover(
+        vocal_wav,
+        tmp_path / "out_no_back.wav",
+        instrumental_path=inst_wav,
+        reference_vocal_path=ref_wav,
+        backing_vocal_path=backing_wav,
+        config=MixConfig(backing_mix=0.0, target_lufs=None),
+    )
+    expected_ref_lufs = measure_lufs(ref_stereo, sr)
+    assert expected_ref_lufs is not None
+    assert res_no_back.reference_lufs == pytest.approx(expected_ref_lufs, abs=0.05)
+    assert res_no_back.vocal_lufs_after is not None
+    assert (res_no_back.vocal_lufs_after + res_no_back.vocal_gain_applied_db) == pytest.approx(
+        expected_ref_lufs, abs=0.05
+    )
+
+    # backing_mix > 0 blends backing_vocal_path into the mix.
+    res_with_back = mix_cover(
+        vocal_wav,
+        tmp_path / "out_with_back.wav",
+        instrumental_path=inst_wav,
+        reference_vocal_path=ref_wav,
+        backing_vocal_path=backing_wav,
+        config=MixConfig(backing_mix=0.5, target_lufs=None),
+    )
+    assert res_with_back.master_lufs is not None and res_no_back.master_lufs is not None
+    assert res_with_back.master_lufs > res_no_back.master_lufs + 0.25
+
+    with pytest.raises(ValueError, match="backing_mix"):
+        MixConfig(backing_mix=1.5).validate()

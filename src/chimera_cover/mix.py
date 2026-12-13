@@ -107,6 +107,7 @@ class MixConfig:
     reverb_mix: float = 0.14
     reverb_rt60_sec: float = 0.75
     vocal_gain_db: float = 0.0
+    backing_mix: float = 0.0
     duck_depth_db: float = -2.5
     duck_low_hz: float = 300.0
     duck_high_hz: float = 3500.0
@@ -140,6 +141,10 @@ class MixConfig:
         wet = _check_finite("reverb_mix", self.reverb_mix)
         if not (0.0 <= wet <= 1.0):
             raise ValueError(f"reverb_mix must be in [0.0, 1.0], got {wet}")
+
+        backing = _check_finite("backing_mix", self.backing_mix)
+        if not (0.0 <= backing <= 1.0):
+            raise ValueError(f"backing_mix must be in [0.0, 1.0], got {backing}")
 
         rt60 = _check_finite("reverb_rt60_sec", self.reverb_rt60_sec)
         if rt60 <= 0.0:
@@ -921,6 +926,7 @@ def mix_cover(
     *,
     instrumental_path: str | Path | None = None,
     reference_vocal_path: str | Path | None = None,
+    backing_vocal_path: str | Path | None = None,
     config: MixConfig | None = None,
     max_duration_sec: float = MAX_DURATION_SEC,
     on_stage: Callable[[str, str], None] | None = None,
@@ -967,6 +973,13 @@ def mix_cover(
             error_cls=MixError,
             label="reference_vocal_path",
         )
+    if backing_vocal_path is not None:
+        inspect_wav_file(
+            backing_vocal_path,
+            max_duration_sec=max_duration_sec,
+            error_cls=MixError,
+            label="backing_vocal_path",
+        )
 
     target_len = (
         _expected_resampled_len(inst_meta.frames, inst_meta.sample_rate, sample_rate)
@@ -982,10 +995,12 @@ def mix_cover(
             target_sr=sample_rate,
             max_duration_sec=max_duration_sec,
         )
-        ref_mono = _match_length_mono(_to_mono(ref_raw), target_len)
+        # Measure reference vocals in stereo so ITU-R BS.1770 channel-summed loudness
+        # matches stereo vocal_wet without a -3.01 LU mono-vs-stereo attenuation bias.
+        ref_stereo = _match_length_stereo(_to_stereo(ref_raw), target_len)
         del ref_raw
-        reference_lufs = measure_lufs(ref_mono, sample_rate)
-        del ref_mono
+        reference_lufs = measure_lufs(ref_stereo, sample_rate)
+        del ref_stereo
 
     vocal_raw, sample_rate = _read_and_prepare_audio(
         vocal_path,
@@ -1051,8 +1066,9 @@ def mix_cover(
     if inst_stereo is not None:
         # Normalize the mono ducking sidechain to a nominal -18 LUFS active level so
         # pocket ducking behaves consistently even when reference stems are very quiet.
-        if vocal_lufs_after is not None:
-            sidechain_gain_db = DUCK_SIDECHAIN_REF_LUFS - vocal_lufs_after
+        sidechain_lufs = measure_lufs(vocal_comp, sample_rate)
+        if sidechain_lufs is not None:
+            sidechain_gain_db = DUCK_SIDECHAIN_REF_LUFS - sidechain_lufs
         else:
             sidechain_gain_db = vocal_gain_applied_db
         vocal_comp *= np.float32(10.0 ** (sidechain_gain_db / 20.0))
@@ -1070,6 +1086,18 @@ def mix_cover(
         del vocal_wet
     else:
         mix_stereo = vocal_wet
+
+    if backing_vocal_path is not None and cfg.backing_mix > 0.0:
+        backing_raw, _ = _read_and_prepare_audio(
+            backing_vocal_path,
+            label="backing_vocal_path",
+            target_sr=sample_rate,
+            max_duration_sec=max_duration_sec,
+        )
+        backing_stereo = _match_length_stereo(_to_stereo(backing_raw), target_len)
+        del backing_raw
+        mix_stereo += np.float32(cfg.backing_mix) * backing_stereo
+        del backing_stereo
     gc.collect()
     _emit_progress(3, total_steps)
 

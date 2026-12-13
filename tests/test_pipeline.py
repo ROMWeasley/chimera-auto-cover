@@ -490,9 +490,11 @@ def test_stage_caching_hits_invalidation_and_separate_dispatch(
             elapsed_sec=0.01,
         )
 
-    def _fake_render(ir: SongIR, out_wav: Path, **_: object) -> Path:
+    def _fake_render(ir: SongIR, out_wav: Path, *, tele_path: Path | None = None, **_: object) -> Path:
         counts["render"] += 1
         sf.write(str(out_wav), _sine(220.0, 0.5, sr=sr, amp=0.2), sr, subtype="FLOAT")
+        if tele_path is not None:
+            Path(tele_path).write_bytes(b"CHTL")
         return Path(out_wav)
 
     def _fake_mix(vocal_wav: Path, out_wav: Path, *, config: MixConfig | None = None, **_: object) -> MixResult:
@@ -534,6 +536,7 @@ def test_stage_caching_hits_invalidation_and_separate_dispatch(
     assert (work / CACHE_FILENAME).is_file()
     assert (work / "vocals_wet.wav").is_file()
     assert (work / "vocals_backing.wav").is_file()
+    assert res1.synthesize.tele_path is not None and res1.synthesize.tele_path.is_file()
 
     # Run 2: exact same config -> 100% cache hit, zero stage re-executions.
     res2 = run_cover_pipeline(media, work, config=cfg, isolate_stages=False)

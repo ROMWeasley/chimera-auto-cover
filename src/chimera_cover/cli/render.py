@@ -33,6 +33,12 @@ def add_mix_options(parser: argparse.ArgumentParser) -> None:
         help="Stereo room reverb wet mix in [0.0, 1.0] (0 disables)",
     )
     parser.add_argument(
+        "--backing-mix",
+        type=float,
+        default=0.0,
+        help="Backing-vocal stem blend in [0.0, 1.0] when vocals_backing.wav exists (default: 0.0)",
+    )
+    parser.add_argument(
         "--duck-db",
         type=float,
         default=-2.5,
@@ -62,6 +68,7 @@ def mix_config_from_args(args: argparse.Namespace) -> MixConfig:
     return MixConfig(
         vocal_gain_db=args.vocal_gain_db,
         reverb_mix=args.reverb_mix,
+        backing_mix=args.backing_mix,
         duck_depth_db=args.duck_db,
         target_lufs=None if args.no_master_norm else args.target_lufs,
         limiter_ceiling_dbfs=args.ceiling_dbfs,
@@ -102,6 +109,12 @@ def register_render_subparsers(
         type=Path,
         default=None,
         help="Optional separated vocal stem WAV for LUFS loudness matching",
+    )
+    mix_p.add_argument(
+        "--backing-vocals",
+        type=Path,
+        default=None,
+        help="Optional backing vocal stem WAV to blend in when --backing-mix > 0",
     )
     mix_p.add_argument("--remux-video", type=Path, default=None, help="Optional source video to remux cover audio into")
     mix_p.add_argument("--video-out", type=Path, default=None, help="Output MP4 path when --remux-video is set")
@@ -211,6 +224,7 @@ def run_mix_step(
     out_wav: Path,
     instrumental_wav: Path | None,
     reference_vocals_wav: Path | None,
+    backing_vocals_wav: Path | None = None,
     config: MixConfig,
     emit_quiet: bool = True,
 ) -> MixResult:
@@ -226,6 +240,7 @@ def run_mix_step(
             out_wav,
             instrumental_path=instrumental_wav,
             reference_vocal_path=reference_vocals_wav,
+            backing_vocal_path=backing_vocals_wav,
             config=config,
             on_stage=_on_stage,
             on_progress=progress.update,
@@ -308,6 +323,7 @@ def handle_mix(args: argparse.Namespace, ui: TerminalUI) -> int:
         out_wav=args.out_wav,
         instrumental_wav=args.instrumental,
         reference_vocals_wav=args.reference_vocals,
+        backing_vocals_wav=args.backing_vocals,
         config=cfg,
     )
     if args.remux_video is not None:

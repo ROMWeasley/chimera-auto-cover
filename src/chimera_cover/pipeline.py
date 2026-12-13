@@ -179,7 +179,7 @@ class SynthesizeConfig:
     remix: RemixConfig = field(default_factory=RemixConfig)
     models_dir: Path | None = None
     dict_path: Path | None = None
-    tele: bool = False
+    tele: bool = True
     float_pcm: bool = False
 
     def validate(self) -> None:
@@ -456,6 +456,7 @@ def _execute_stage_local(
             Path(payload["out_wav"]),
             instrumental_path=Path(payload["instrumental_wav"]) if payload.get("instrumental_wav") else None,
             reference_vocal_path=Path(payload["reference_vocals_wav"]) if payload.get("reference_vocals_wav") else None,
+            backing_vocal_path=Path(payload["backing_vocals_wav"]) if payload.get("backing_vocals_wav") else None,
             config=MixConfig(**dict(payload["config"])),
             on_stage=on_stage,
             on_progress=mix_prog,
@@ -779,6 +780,7 @@ def remix_cover(
 
     inst_wav = p if (p := work_path / "instrumental.wav").is_file() else None
     ref_vocals_wav = p if (p := work_path / "vocals.wav").is_file() else None
+    backing_vocals_wav = p if (p := work_path / "vocals_backing.wav").is_file() else None
     out_wav = Path(cfg.out_wav) if cfg.out_wav is not None else work_path / "cover.wav"
 
     # 1. Post-DSP Mix & Mastering
@@ -787,6 +789,7 @@ def remix_cover(
         "v": CACHE_SCHEMA_VERSION, "stage": "mix", "dry_wav": _hash_file_sha256(dry_wav),
         "instrumental_wav": _hash_file_sha256(inst_wav) if inst_wav else None,
         "reference_vocals_wav": _hash_file_sha256(ref_vocals_wav) if ref_vocals_wav else None,
+        "backing_vocals_wav": _hash_file_sha256(backing_vocals_wav) if backing_vocals_wav else None,
         "out_wav": str(out_wav.resolve()), "config": asdict(cfg.mix),
     })
     if use_cache and (mix_hit := cache.lookup("mix", mix_key)) is not None:
@@ -800,6 +803,7 @@ def remix_cover(
             {"vocal_wav": str(dry_wav), "out_wav": str(out_wav),
              "instrumental_wav": str(inst_wav) if inst_wav else None,
              "reference_vocals_wav": str(ref_vocals_wav) if ref_vocals_wav else None,
+             "backing_vocals_wav": str(backing_vocals_wav) if backing_vocals_wav else None,
              "config": asdict(cfg.mix)},
             work_path, isolate_stages=isolate_stages, threads=1, timeout_sec=stage_timeout_sec,
             on_event=on_event, should_cancel=should_cancel,
