@@ -98,8 +98,9 @@ def _normalize_word_chars(
     *,
     is_upper: bool,
 ) -> tuple[str, tuple[int, ...]]:
-    # Preserve German 'ß' by using .lower() instead of .casefold() for lowercase vocabs.
-    folded = text.translate(_APOSTROPHE_TRANS)
+    # Normalize NFD umlauts to NFC first so German vocabs match `ä/ö/ü` directly,
+    # and use .lower() instead of .casefold() to preserve `ß`.
+    folded = unicodedata.normalize("NFC", text).translate(_APOSTROPHE_TRANS)
     cased = folded.upper() if is_upper else folded.lower()
 
     norm_chars: list[str] = []
@@ -133,7 +134,7 @@ def _tokenize_lyrics_lines(
     line_idx = start_line_index
 
     for raw_line in lyrics_text.splitlines():
-        stripped = raw_line.strip()
+        stripped = unicodedata.normalize("NFC", raw_line).strip()
         if not stripped or _SECTION_HEADER_RE.match(stripped):
             continue
 

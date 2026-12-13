@@ -35,9 +35,9 @@ from chimera_cover.models import (
 
 TRANSCRIPT_SCHEMA_VERSION = 1
 WHISPER_SAMPLE_RATE = 16_000
-DEFAULT_MAX_CHUNK_SEC = 28.0
+DEFAULT_MAX_CHUNK_SEC = 12.0
 DEFAULT_ACTIVITY_DBFS = -45.0
-DEFAULT_MIN_SILENCE_SEC = 1.0
+DEFAULT_MIN_SILENCE_SEC = 0.5
 DEFAULT_PAD_SEC = 0.35
 SUPPORTED_ASR_LANGUAGES = frozenset({"en", "de", "auto"})
 
@@ -48,7 +48,7 @@ ASR_MIN_SIGNAL_PEAK = 1e-4
 DEFAULT_VAD_THRESHOLD = 0.35
 DEFAULT_VAD_NEG_THRESHOLD = 0.20
 DEFAULT_VAD_MIN_SPEECH_SEC = 0.15
-DEFAULT_VAD_MIN_SILENCE_SEC = 0.60
+DEFAULT_VAD_MIN_SILENCE_SEC = 0.35
 DEFAULT_VAD_PAD_SEC = 0.25
 
 DEFAULT_NUM_BEAMS = 5
@@ -63,7 +63,7 @@ _NON_SPEECH_TAG_RE = re.compile(
     r"laughter|lachen|silence|stille|blank_audio|noise|inhale|exhale)\s*[\])]",
     flags=re.IGNORECASE,
 )
-_REPEAT_WORD_RE = re.compile(r"\b([^\W\d_]+)(?:[\s,]+\1){3,}\b", flags=re.IGNORECASE)
+_REPEAT_WORD_RE = re.compile(r"\b([^\W\d_]+)(?:[\s,]+\1){7,}\b", flags=re.IGNORECASE)
 _WHITESPACE_RE = re.compile(r"\s+")
 _LANG_TOKEN_RE = re.compile(r"^<\|([a-z]{2,3})\|>$")
 
@@ -496,6 +496,24 @@ def plan_vocal_chunks(
     return chunks
 
 
+def _to_token_ids(obj: Any) -> list[int]:
+    """Extract a flat 1-D list of integer token IDs from a tensor, list, or ModelOutput dict."""
+    if obj is None:
+        return []
+    if isinstance(obj, dict):
+        obj = obj.get("sequences")
+    elif hasattr(obj, "sequences"):
+        obj = obj.sequences
+    if obj is None:
+        return []
+    raw = obj.tolist() if hasattr(obj, "tolist") else list(obj)
+    if raw and hasattr(raw[0], "tolist"):
+        raw = raw[0].tolist()
+    elif raw and isinstance(raw[0], (list, tuple)):
+        raw = raw[0]
+    return [int(t) for t in raw]
+
+
 def _extract_language_code(token_ids: list[int], tokenizer: Any) -> str | None:
     for tid in token_ids[:4]:
         tok = tokenizer.convert_ids_to_tokens(int(tid))
@@ -531,11 +549,13 @@ def _extract_whisper_segments(
     """Convert Whisper generate() output (with or without timestamped segments) into TranscriptSegments."""
     if isinstance(generate_out, dict) and "segments" in generate_out:
         sequences = generate_out.get("sequences")
+        lang_detected = False
         if detect_lang and sequences is not None and len(sequences) > 0:
-            seq_ids = [int(t) for t in sequences[0].tolist()]
+            seq_ids = _to_token_ids(sequences)
             det = _extract_language_code(seq_ids, tokenizer)
             if det is not None:
                 detected_votes[det] += 1
+                lang_detected = True
 
         raw_segs = generate_out["segments"][0] if generate_out["segments"] else []
         out_segs: list[TranscriptSegment] = []
@@ -546,11 +566,17 @@ def _extract_whisper_segments(
             toks = seg.get("tokens")
             if toks is None:
                 continue
-            seq_ids = [int(t) for t in (toks.tolist() if hasattr(toks, "tolist") else toks)]
-            if detect_lang and not sequences:
-                det = _extract_language_code(seq_ids, tokenizer)
+            seq_ids = _to_token_ids(toks)
+            if detect_lang and not lang_detected:
+                # Transformers >=5.x strips BOS/lang tokens from `sequences` and `seg["tokens"]`
+                # when `return_segments=True`, keeping the full token sequence in `seg["result"]`.
+                res_ids = _to_token_ids(seg.get("result"))
+                det = _extract_language_code(res_ids, tokenizer) if res_ids else None
+                if det is None:
+                    det = _extract_language_code(seq_ids, tokenizer)
                 if det is not None:
                     detected_votes[det] += 1
+                    lang_detected = True
             cleaned = clean_transcript_text(tokenizer.decode(seq_ids, skip_special_tokens=True))
             if not cleaned:
                 continue

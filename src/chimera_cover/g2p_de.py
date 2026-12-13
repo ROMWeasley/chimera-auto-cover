@@ -153,6 +153,66 @@ _NON_PREFIX_COMPOUND_PREFIXES: tuple[str, ...] = (
     "vorgestern",
     "übergestern",
 )
+# Non-prefix roots starting with `be-`, `ge-`, or `er-` whose initial syllable is the stressed stem.
+_NON_INSEPARABLE_PREFIX_EXACT: frozenset[str] = frozenset(
+    {
+        "becher",
+        "bechern",
+        "bechers",
+        "beere",
+        "beeren",
+        "beide",
+        "beiden",
+        "beider",
+        "beides",
+        "beine",
+        "beinen",
+        "berg",
+        "berge",
+        "bergen",
+        "besen",
+        "besser",
+        "bessere",
+        "besseren",
+        "besserer",
+        "besseres",
+        "bessern",
+        "bessert",
+        "bete",
+        "beten",
+        "betest",
+        "betet",
+        "bett",
+        "betten",
+        "erbe",
+        "erben",
+        "erde",
+        "erden",
+        "erdig",
+        "ernst",
+        "ernste",
+        "ernte",
+        "ernten",
+        "gebe",
+        "geben",
+        "gegen",
+        "gegend",
+        "gehe",
+        "gehen",
+        "gehst",
+        "geht",
+        "geige",
+        "geigen",
+        "geist",
+        "geister",
+        "gelb",
+        "gelbe",
+        "geld",
+        "gelder",
+        "gern",
+        "gerne",
+    }
+)
 
 _SPELLING_VOWELS = frozenset("aeiouyäöü")
 _BACK_VOWELS_ORTHO = frozenset("aou")
@@ -259,17 +319,23 @@ def _is_long_vowel_context(word: str, after_idx: int) -> bool:
         return True
 
     # Two-letter consonant digraphs/clusters force a short vowel unless covered above.
-    if rest.startswith(("ck", "tz", "ss", "ng", "nk", "sch", "ch", "pf")):
+    # `ch` allows long vowels for `u`/`ü`/`a` in open syllables (`Bücher`, `Suche`, `Sprache`),
+    # while `e`/`i`/`o`/`ö` before `ch` (`Becher`, `sicher`, `Woche`, `Löcher`) stay short/lax.
+    if rest.startswith(("ck", "tz", "ss", "ng", "nk", "sch", "pf")):
+        return False
+    if rest.startswith("ch") and after_idx > 0 and word[after_idx - 1] not in ("u", "ü", "a"):
         return False
     if rest[0] in ("x", "z"):
         return False
 
-    # Count consecutive consonant letters after the vowel.
+    # Count consecutive consonant units after the vowel (`ch` counts as 1 unit).
     cons_run = 0
-    for ch in rest:
-        if ch in _SPELLING_VOWELS:
+    idx = 0
+    while idx < len(rest):
+        if rest[idx] in _SPELLING_VOWELS:
             break
         cons_run += 1
+        idx += 2 if rest.startswith("ch", idx) else 1
 
     # Single consonant before vowel (open syllable) or single final consonant -> tense/long.
     return cons_run <= 1
@@ -290,7 +356,7 @@ def _is_sp_st_onset(word: str, idx: int) -> bool:
 
 
 def _match_inseparable_prefix(word: str) -> str | None:
-    if _is_non_prefix_st_sp_word(word):
+    if _is_non_prefix_st_sp_word(word) or word in _NON_INSEPARABLE_PREFIX_EXACT:
         return None
     for prefix in _INSEPARABLE_PREFIXES:
         if word.startswith(prefix) and len(word) > len(prefix) + 1:
@@ -331,6 +397,7 @@ def german_word_to_segments(word: str) -> list[Segment]:
 
     prefix = _match_inseparable_prefix(clean)
     phones: list[tuple[str, bool]] = []  # (ipa, vowel_is_reduced_ending)
+    forced_stress_idx: int | None = None
     i = 0
     n = len(clean)
     last_ortho_vowel = ""
@@ -389,9 +456,19 @@ def german_word_to_segments(word: str) -> list[Segment]:
             i += 2
             continue
 
-        # 2. Unstressed word-final endings (`-ig`, `-er`, `-e`, `-en`, `-el`, `-em`, `-es`).
+        # 2. Unstressed word-final endings (`-ig`, `-er`, `-e`, `-en`, `-el`, `-em`, `-es`, `-ens`, `-end`, `-ends`)
+        #    and stressed Latinate `-tion` endings.
         if _has_vowel_earlier(clean, i):
             rem = clean[i:]
+            if rem in ("tion", "tions", "tionen"):
+                phones.extend([("ts", False), ("i", False)])
+                forced_stress_idx = len(phones)
+                phones.extend([("o", False), ("n", False)])
+                if rem == "tions":
+                    phones.append(("s", False))
+                elif rem == "tionen":
+                    phones.extend([("ə", True), ("n", False)])
+                break
             if rem == "ig":
                 phones.extend([("ɪ", True), ("ç", False)])
                 break
@@ -400,7 +477,12 @@ def german_word_to_segments(word: str) -> list[Segment]:
                 for tail in rem[2:]:
                     phones.append((tail, False))
                 break
-            if rem in ("e", "en", "el", "em", "es"):
+            if rem in ("end", "ends"):
+                phones.extend([("ə", True), ("n", False), ("t", False)])
+                if rem == "ends":
+                    phones.append(("s", False))
+                break
+            if rem in ("e", "en", "el", "em", "es", "ens"):
                 phones.append(("ə", True))
                 for tail in rem[1:]:
                     phones.append((tail, False))
@@ -544,7 +626,9 @@ def german_word_to_segments(word: str) -> list[Segment]:
     # Assign primary stress to the first stem vowel (skipping inseparable prefixes when present).
     vowel_positions = [idx for idx, (ipa, _) in enumerate(phones) if is_chimera_vowel(ipa)]
     stressed_idx: int | None = None
-    if vowel_positions:
+    if forced_stress_idx is not None:
+        stressed_idx = forced_stress_idx
+    elif vowel_positions:
         if prefix is not None and len(vowel_positions) >= 2:
             stressed_idx = vowel_positions[1]
         else:

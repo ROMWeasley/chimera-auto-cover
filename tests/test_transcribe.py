@@ -74,8 +74,10 @@ def test_plan_vocal_chunks_silence_splitting_and_energy_dips() -> None:
 def test_clean_transcript_text_artifacts_and_repetition() -> None:
     assert clean_transcript_text("  ♪ [Music] Hello   world! (Instrumental) ♫ ") == "Hello world!"
     assert clean_transcript_text("Große Straße, über alles!") == "Große Straße, über alles!"
-    assert clean_transcript_text("oh la la la la la yeah") == "oh la la yeah"
-    assert clean_transcript_text("La, la, la, la, la") == "La La"
+    assert clean_transcript_text("oh oh oh oh") == "oh oh oh oh"
+    assert clean_transcript_text("oh la la la la la yeah") == "oh la la la la la yeah"
+    assert clean_transcript_text("La, la, la, la, la") == "La, la, la, la, la"
+    assert clean_transcript_text("la la la la la la la la") == "la la"
     assert clean_transcript_text("hey hey hey") == "hey hey hey"
     assert clean_transcript_text("[BLANK_AUDIO]") == ""
 
@@ -450,6 +452,62 @@ def test_extract_whisper_segments_offsets_and_clamping() -> None:
         ("first line", 5.2, 6.4),
         ("second line", 6.4, 7.5),
     ]
+
+
+def test_extract_whisper_segments_torch_tensor_stripped_bos_auto_lang() -> None:
+    import torch
+
+    class _FakeTok:
+        def convert_ids_to_tokens(self, tid: int) -> str:
+            return {50261: "<|de|>"}.get(tid, "tok")
+
+        def decode(self, seq: list[int], skip_special_tokens: bool = True) -> str:
+            return "hallo welt" if 10 in seq else ""
+
+    votes: Counter[str] = Counter()
+    # Transformers >=5.x returns a torch.Tensor `sequences` without BOS/lang tokens
+    # and keeps the full sequence (including <|startoftranscript|><|de|>) in `seg["result"]`.
+    out = {
+        "sequences": torch.tensor([[50364, 10, 50464]]),
+        "segments": [
+            [
+                {
+                    "start": 0.1,
+                    "end": 1.2,
+                    "tokens": torch.tensor([50364, 10, 50464]),
+                    "result": torch.tensor([50258, 50261, 50359, 50364, 10, 50464]),
+                }
+            ]
+        ],
+    }
+    segs = _extract_whisper_segments(
+        out,
+        _FakeTok(),
+        chunk_start_sec=0.0,
+        chunk_end_sec=2.0,
+        duration_sec=2.0,
+        prev_end_sec=0.0,
+        detect_lang=True,
+        detected_votes=votes,
+    )
+    assert votes["de"] == 1
+    assert len(segs) == 1 and segs[0].text == "hallo welt"
+
+    # Also handle `seg["result"]` returned as a dict/ModelOutput containing `sequences`.
+    votes2: Counter[str] = Counter()
+    out["segments"][0][0]["result"] = {"sequences": torch.tensor([[50258, 50261, 50359, 50364, 10, 50464]])}
+    segs2 = _extract_whisper_segments(
+        out,
+        _FakeTok(),
+        chunk_start_sec=0.0,
+        chunk_end_sec=2.0,
+        duration_sec=2.0,
+        prev_end_sec=0.0,
+        detect_lang=True,
+        detected_votes=votes2,
+    )
+    assert votes2["de"] == 1
+    assert len(segs2) == 1 and segs2[0].text == "hallo welt"
 
 
 def test_transcribe_with_vad_and_anchored_align_cli(

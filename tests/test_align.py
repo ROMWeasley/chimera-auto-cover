@@ -652,3 +652,31 @@ def test_ctc_forced_align_sqrt_checkpoint_matches_direct_exactly(
                 word_delim_id=4,
             )
         assert checkpointed == direct
+
+
+def test_prepare_lyric_targets_normalizes_nfd_german_umlauts() -> None:
+    de_vocab = {
+        "<pad>": 0,
+        "|": 1,
+        "a": 2,
+        "b": 3,
+        "e": 4,
+        "h": 5,
+        "i": 6,
+        "l": 7,
+        "n": 8,
+        "o": 9,
+        "r": 10,
+        "u": 11,
+        "ä": 12,
+        "ö": 13,
+        "ü": 14,
+        "ß": 15,
+        "c": 16,
+    }
+    nfd_lyrics = "u\u0308ber a\u0308hnlich o\u0308l"
+    targets = prepare_lyric_targets(nfd_lyrics, de_vocab, language="de")
+    assert [t.normalized for t in targets] == ["über", "ähnlich", "öl"]
+    assert targets[0].token_ids[0] == de_vocab["ü"]
+    assert targets[1].token_ids[0] == de_vocab["ä"]
+    assert targets[2].token_ids[0] == de_vocab["ö"]

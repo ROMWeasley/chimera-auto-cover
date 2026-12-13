@@ -550,3 +550,41 @@ def test_tier1_non_lexical_vocalizations_and_render_smoke(tmp_path: Path) -> Non
     assert sr == 48_000
     assert np.all(np.isfinite(samples))
     assert float(np.sqrt(np.mean(samples.astype(np.float64) ** 2))) > 0.005
+
+
+def test_german_g2p_prefix_ch_tion_and_ends_fixes() -> None:
+    de = GermanG2P()
+
+    # Non-prefix roots must keep stressed stem vowels instead of reducing initial `be-/ge-/er-`.
+    for word, expected_v in (
+        ("gehen", "e"),
+        ("geben", "e"),
+        ("gegen", "e"),
+        ("gerne", "ɛ"),
+        ("besser", "ɛ"),
+        ("beten", "e"),
+        ("Erde", "ɛ"),
+        ("Becher", "ɛ"),
+    ):
+        syls = de.word_to_syllables(word)
+        assert syls[0].nucleus.ipa == expected_v, (word, syls)
+        assert syls[0].nucleus.stress == 1, (word, syls)
+
+    # `ch` allows long /yː/ in `Bücher`, while `cht` stays short /ɪ/ in `Licht`.
+    assert de.word_to_syllables("Bücher")[0].nucleus.ipa == "y"
+    assert de.word_to_syllables("Licht")[0].nucleus.ipa == "ɪ"
+
+    # `-tion` uses /ts/ + stressed /oː/ rather than /t/ + initial stress.
+    for word in ("Nation", "Station", "Aktion"):
+        syls = de.word_to_syllables(word)
+        assert [s.nucleus.ipa for s in syls[-2:]] == ["i", "o"]
+        assert syls[-1].nucleus.stress == 1
+        assert [s.ipa for s in syls[-2].onset] == ["ts"]
+
+    # `-ends` / `-ens` reduce to schwa with final devoiced /ts/ for `-ends`.
+    assert [s.ipa for s in de.word_to_syllables("Abends")[-1].coda] == ["n", "t", "s"]
+    assert de.word_to_syllables("Abends")[-1].nucleus.ipa == "ə"
+    for word in ("Morgens", "bestens", "erstens"):
+        syls = de.word_to_syllables(word)
+        assert syls[-1].nucleus.ipa == "ə"
+        assert [s.ipa for s in syls[-1].coda] == ["n", "s"]
