@@ -312,6 +312,9 @@ _HYPHEN_NASAL_PART_RE = re.compile(r"^(h*)([mn]+)(h*)$")
 _SUSTAINED_VOWEL_RE = re.compile(r"^(h*)([aeiouäöü]+)(h*)$")
 _VOCAL_PULSE_TOKEN_RE = re.compile(r"^[aeiouäöüh]+$")
 _VOCAL_PULSE_GROUP_RE = re.compile(r"(h*)([aeiouäöü]+)")
+_CV_VOCALIZATION_PART_RE = re.compile(r"^([ln])([aeiouäöü]+)(h*)$")
+_CV_VOCALIZATION_CHAIN_RE = re.compile(r"^(?:l[aeiouäöü]+h*){3,}$|^(?:n[aeiouäöü]+h*){3,}$")
+_CV_VOCALIZATION_SYLLABLE_RE = re.compile(r"([ln])([aeiouäöü]+)(h*)")
 
 
 class PhoneticsError(RuntimeError):
@@ -667,6 +670,72 @@ def _vocalization_vowel_ipa(vowel_run: str, trailing_h: int, *, language: str) -
     return None
 
 
+def _split_uniform_vowel_runs(vowel_run: str) -> list[str]:
+    """Split a mixed vowel string such as ``ieeeo`` into uniform runs ``['i', 'eee', 'o']``."""
+    if not vowel_run:
+        return []
+    runs: list[str] = []
+    start = 0
+    for idx in range(1, len(vowel_run)):
+        if vowel_run[idx] != vowel_run[start]:
+            runs.append(vowel_run[start:idx])
+            start = idx
+    runs.append(vowel_run[start:])
+    return runs
+
+
+def _vocalization_vowel_ipas(
+    vowel_run: str,
+    trailing_h: int,
+    *,
+    language: str,
+) -> list[tuple[str, str]] | None:
+    """Map a possibly mixed vowel run into pure CHIMERA monophthongs, merging identical IPAs."""
+    sub_runs = _split_uniform_vowel_runs(vowel_run)
+    if not sub_runs:
+        return None
+    mapped: list[tuple[str, str]] = []
+    for idx, sub in enumerate(sub_runs):
+        sub_trail = trailing_h if idx == len(sub_runs) - 1 else 0
+        ipa = _vocalization_vowel_ipa(sub, sub_trail, language=language)
+        if ipa is None:
+            return None
+        if mapped and mapped[-1][1] == ipa:
+            prev_text, _ = mapped[-1]
+            mapped[-1] = (prev_text + sub, ipa)
+        else:
+            mapped.append((sub, ipa))
+    return mapped
+
+
+def _build_cv_vocalization_syllables(
+    cv_groups: list[tuple[str, str, str]],
+    *,
+    language: str,
+) -> list[Syllable] | None:
+    """Build pure monophthong CV syllables for repeated vocalization chains like ``lalala``."""
+    cv_syllables: list[Syllable] = []
+    for idx, (cons, v_run, trail_h) in enumerate(cv_groups):
+        ipas = _vocalization_vowel_ipas(v_run, len(trail_h), language=language)
+        if ipas is None:
+            return None
+        for sub_idx, (sub_text, ipa) in enumerate(ipas):
+            is_sub_last = sub_idx == len(ipas) - 1
+            cv_syllables.append(
+                Syllable(
+                    text=f"{cons}{sub_text}" if sub_idx == 0 else sub_text,
+                    onset=[Segment(ipa=cons)] if sub_idx == 0 else [],
+                    nucleus=Segment(
+                        ipa=ipa,
+                        stress=1 if (idx == 0 and sub_idx == 0) else 0,
+                        breathy=True if (is_sub_last and len(trail_h) >= 2) else None,
+                    ),
+                    coda=[],
+                )
+            )
+    return _finalize_vocalization(cv_syllables) if cv_syllables else None
+
+
 def _finalize_vocalization(syllables: list[Syllable]) -> list[Syllable]:
     normalized = [normalize_syllable(syl) for syl in syllables]
     if normalized:
@@ -786,6 +855,15 @@ def parse_vocalization_syllables(word: str, *, language: str = "en") -> list[Syl
                 )
             if valid_all and parsed_parts:
                 return _finalize_vocalization(parsed_parts)
+            # Hyphenated repeated CV vocalization chains (`la-la-la`, `na-na-na`).
+            if len(parts) >= 3:
+                cv_matches = [_CV_VOCALIZATION_PART_RE.fullmatch(p) for p in parts]
+                if all(m is not None for m in cv_matches):
+                    cv_groups = [m.groups() for m in cv_matches if m is not None]
+                    if len({g[0] for g in cv_groups}) == 1:
+                        cv_syllables = _build_cv_vocalization_syllables(cv_groups, language=lang)
+                        if cv_syllables is not None:
+                            return cv_syllables
         return None
 
     # 3. Single sustained repeated-letter vowel (`ooooh`, `aaaah`, `eeee`, `uuuh`, `ohhh`, `haaah`).
@@ -818,38 +896,60 @@ def parse_vocalization_syllables(word: str, *, language: str = "en") -> list[Syl
                         )
                     ]
                 )
-        return None
 
-    # 4. Single-token intervocalic-h vocalized pulses (`eeeeeheheee`, `hehe`, `haha`, `ohoho`, `huhu`).
+    # 4. Single-token intervocalic-h & mixed-vowel vocalized pulses (`eeeeeheheee`, `eehoohohohohieeeoh`).
     if _VOCAL_PULSE_TOKEN_RE.fullmatch(clean):
         groups = _VOCAL_PULSE_GROUP_RE.findall(clean)
-        if len(groups) >= 2:
+        allow_mixed_single = (
+            len(groups) == 1
+            and (
+                len(_split_uniform_vowel_runs(groups[0][1])) >= 3
+                or any(len(r) >= 3 for r in _split_uniform_vowel_runs(groups[0][1]))
+            )
+        )
+        if len(groups) >= 2 or allow_mixed_single:
             trail_h_len = len(clean) - len(clean.rstrip("h"))
             pulse_syllables: list[Syllable] = []
             for idx, (h_run, v_run) in enumerate(groups):
                 # Intervocalic `ooh` inside a multi-pulse token maps `o{2,}` to `u̝` in EN.
                 effective_trail = 1 if (idx < len(groups) - 1 or trail_h_len > 0) else 0
-                ipa = _vocalization_vowel_ipa(v_run, effective_trail, language=lang)
-                if ipa is None:
+                ipas = _vocalization_vowel_ipas(v_run, effective_trail, language=lang)
+                if ipas is None:
                     return None
-                if idx == 0:
-                    onset = [Segment(ipa="h")] if h_run else []
-                else:
-                    onset = [Segment(ipa="ɦ", dur=VOCALIZATION_GLOTTAL_FRICATIVE_DUR_SEC)]
-                is_last = idx == len(groups) - 1
-                pulse_syllables.append(
-                    Syllable(
-                        text=f"{h_run}{v_run}" + ("h" * trail_h_len if is_last else ""),
-                        onset=onset,
-                        nucleus=Segment(
-                            ipa=ipa,
-                            stress=1 if idx == 0 else 0,
-                            breathy=True if (is_last and trail_h_len >= 2) else None,
-                        ),
-                        coda=[],
+                is_last_group = idx == len(groups) - 1
+                for sub_idx, (sub_text, ipa) in enumerate(ipas):
+                    is_first_sub = sub_idx == 0
+                    is_last_sub = is_last_group and (sub_idx == len(ipas) - 1)
+                    if idx == 0 and is_first_sub:
+                        onset = [Segment(ipa="h")] if h_run else []
+                    elif is_first_sub:
+                        onset = [Segment(ipa="ɦ", dur=VOCALIZATION_GLOTTAL_FRICATIVE_DUR_SEC)]
+                    else:
+                        onset = []
+                    pulse_syllables.append(
+                        Syllable(
+                            text=(
+                                (f"{h_run}{sub_text}" if is_first_sub else sub_text)
+                                + ("h" * trail_h_len if is_last_sub else "")
+                            ),
+                            onset=onset,
+                            nucleus=Segment(
+                                ipa=ipa,
+                                stress=1 if (idx == 0 and is_first_sub) else 0,
+                                breathy=True if (is_last_sub and trail_h_len >= 2) else None,
+                            ),
+                            coda=[],
+                        )
                     )
-                )
             return _finalize_vocalization(pulse_syllables)
+
+    # 5. Unhyphenated repeated CV vocalization chains (`lalala`, `nanana`, `laaaalaaaala`).
+    if _CV_VOCALIZATION_CHAIN_RE.fullmatch(clean):
+        cv_groups = _CV_VOCALIZATION_SYLLABLE_RE.findall(clean)
+        if len(cv_groups) >= 3:
+            cv_syllables = _build_cv_vocalization_syllables(cv_groups, language=lang)
+            if cv_syllables is not None:
+                return cv_syllables
 
     return None
 

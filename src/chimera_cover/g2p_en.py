@@ -518,6 +518,9 @@ def _append_possessive_s(segs: list[Segment]) -> None:
         segs.append(Segment(ipa="z", stress=0))
 
 
+_STRETCHED_CHAR_RE = re.compile(r"(.)\1{2,}")
+
+
 class EnglishG2P:
     """English text-to-syllable converter backed by optional CMUdict + MIT OOV fallback."""
 
@@ -695,6 +698,19 @@ class EnglishG2P:
             apostrophe_segs = self._resolve_apostrophe_oov(clean)
             if apostrophe_segs is not None:
                 return apostrophe_segs
+
+        if _STRETCHED_CHAR_RE.search(clean):
+            collapse_two = _STRETCHED_CHAR_RE.sub(r"\1\1", clean)
+            if collapse_two != clean:
+                entry = self._lookup_entry(collapse_two)
+                if entry is not None:
+                    return arpabet_to_segments(entry)
+            collapse_one = _STRETCHED_CHAR_RE.sub(r"\1", clean)
+            if collapse_one != clean:
+                entry = self._lookup_entry(collapse_one)
+                if entry is not None:
+                    return arpabet_to_segments(entry)
+            return english_oov_to_segments(collapse_one)
 
         return english_oov_to_segments(clean)
 

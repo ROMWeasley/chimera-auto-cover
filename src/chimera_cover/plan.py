@@ -32,6 +32,7 @@ from chimera_cover.ir import (
 )
 from chimera_cover.phonetics import (
     CHIMERA_DIPHTHONGS,
+    CHIMERA_NUCLEI,
     CHIMERA_VOWELS,
     SUPPORTED_G2P_LANGUAGES,
     is_vocalization_word,
@@ -75,6 +76,7 @@ SHORT_VOICELESS_CODA_SLOT_SEC = 0.12
 SHORT_VOICELESS_CODA_MAX_SHARE = 0.30
 CHIMERA_MIN_CONSONANT_DUR_SEC = 0.025
 MAX_TAIL_EXTENSION_SEC = 0.55
+MAX_SUSTAINED_TAIL_EXTENSION_SEC = 10.0
 PHRASE_TAIL_CLEARANCE_SEC = 0.12
 TAIL_PRESSURE_THRESHOLD_CMH2O = 4.8
 TAIL_RMS_FLOOR_DBFS = -42.0
@@ -550,8 +552,10 @@ def extend_phrase_final_end_sec(
         return round(word_end_sec, 4)
 
     hop_sec = _frame_hop_sec(analysis)
-    limit_sec = min(max_end_sec, word_end_sec + MAX_TAIL_EXTENSION_SEC)
+    soft_limit_sec = min(max_end_sec, word_end_sec + MAX_TAIL_EXTENSION_SEC)
+    limit_sec = min(max_end_sec, word_end_sec + MAX_SUSTAINED_TAIL_EXTENSION_SEC)
     start_idx = max(0, int(math.floor(word_end_sec / hop_sec)))
+    soft_end_idx = min(len(f0_track), int(math.floor(soft_limit_sec / hop_sec)))
     end_idx = min(len(f0_track), int(math.floor(limit_sec / hop_sec)))
     if end_idx <= start_idx:
         return round(word_end_sec, 4)
@@ -572,6 +576,9 @@ def extend_phrase_final_end_sec(
             last_active_idx = idx
             unvoiced_run = 0
         else:
+            # Beyond the 0.55 s soft cap, require contiguous voiced energy without bridging gaps.
+            if idx >= soft_end_idx:
+                break
             unvoiced_run += 1
             if unvoiced_run > TAIL_MAX_UNVOICED_BRIDGE_FRAMES:
                 break
@@ -681,17 +688,18 @@ def split_melisma_notes(
         shifted_midi = round(min(MAX_MIDI, max(MIN_MIDI, midi + semitones)), 3)
         is_first = idx == 0
         is_last = idx == len(merged) - 1
-        # CHIMERA `plan_song` reads `melisma` note's own `nucleus.ipa`, so clone parent nucleus.
+        # CHIMERA `plan_song` reads `melisma` note's own `nucleus.ipa`, and `last_of_chain`
+        # resolves coda/closing/nasal_lead from the parent (`melisma=None`) syllable.
         mel_syl = Syllable(
             text=syl.text if is_first else "~",
             onset=list(syl.onset) if is_first else [],
             nucleus=replace(syl.nucleus),
-            coda=orig_coda if is_last else [],
+            coda=orig_coda if is_first else [],
             melisma=None if is_first else True,
             word_end=orig_word_end if is_last else False,
             phrase_end=False,
-            nasal_lead=syl.nasal_lead if is_last else None,
-            closing=syl.closing if is_last else None,
+            nasal_lead=syl.nasal_lead if is_first else None,
+            closing=syl.closing if is_first else None,
             voice_lag=syl.voice_lag if is_first else None,
             onset_share=syl.onset_share if is_first else None,
         )
@@ -859,7 +867,7 @@ def build_song_ir(
                 else:
                     syl.onset_share = None
 
-                allow_melisma = is_voc or (not syl.coda and syl.nucleus.ipa in CHIMERA_VOWELS)
+                allow_melisma = is_voc or (syl.nucleus.ipa in CHIMERA_NUCLEI)
                 emitted_notes = split_melisma_notes(
                     syl,
                     syl_start,

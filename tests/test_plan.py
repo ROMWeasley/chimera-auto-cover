@@ -786,3 +786,51 @@ def test_spiky_short_word_phrase_grouping_and_short_word_render(tmp_path: Path) 
         hi = min(len(samples), int(round(max(span.end_sec, span.start_sec + 0.08) * sr)))
         rms_db = 20.0 * math.log10(max(float(np.sqrt(np.mean(samples[lo:hi].astype(np.float64) ** 2))), 1e-9))
         assert rms_db > -28.0
+
+
+def test_sustained_tail_extension_and_diphthong_coda_melisma(tmp_path: Path) -> None:
+    # Sustained voiced energy continues for 1.6 s past word_end (0.40 -> 2.00) then drops to silence.
+    n_frames = 250
+    f0 = [220.0 if idx < 200 else 0.0 for idx in range(n_frames)]
+    pressure = [8.5 if idx < 200 else 0.0 for idx in range(n_frames)]
+    rms = [-18.0 if idx < 200 else -70.0 for idx in range(n_frames)]
+    analysis = _synthetic_analysis(
+        duration_sec=2.5,
+        f0_hz=f0,
+        pressure_cmh2o=pressure,
+        rms_dbfs=rms,
+        notes=[
+            DetectedNote(start_sec=0.10, end_sec=0.70, pitch_hz=261.63, midi=60.0),
+            DetectedNote(start_sec=0.70, end_sec=1.35, pitch_hz=329.63, midi=64.0),
+            DetectedNote(start_sec=1.35, end_sec=2.00, pitch_hz=392.00, midi=67.0),
+        ],
+    )
+    extended = extend_phrase_final_end_sec(analysis, 0.40, max_end_sec=2.40)
+    assert extended == pytest.approx(2.00, abs=0.02)
+
+    # Diphthong + coda ("time" -> /t aɪ m/) splits into melisma chain with coda on parent for Chimera last_of_chain.
+    alignment = LyricsAlignment(
+        source_path="synthetic_vocals.wav",
+        language="en",
+        model_id="wav2vec2-en",
+        duration_sec=2.5,
+        words=[_word("time", 0.10, 0.40, line_index=0)],
+        mean_confidence=0.95,
+    )
+    res = build_song_ir(analysis, alignment)
+    assert res.phrase_count == 1
+    notes = res.song_ir.phrases[0].notes
+    assert len(notes) == 3
+    assert notes[0].syl.melisma is None
+    assert [seg.ipa for seg in notes[0].syl.coda] == ["m"]
+    assert all(n.syl.melisma is True and n.syl.coda == [] for n in notes[1:])
+    assert sum(n.beats for n in notes) == pytest.approx(1.90, abs=0.03)
+
+    from chimera_cover.render import render_song_ir
+
+    out_wav = tmp_path / "diphthong_coda_melisma.wav"
+    render_song_ir(res.song_ir, out_wav)
+    samples, sr = sf.read(out_wav, dtype="float32")
+    assert sr == 48_000
+    assert np.all(np.isfinite(samples))
+    assert float(np.sqrt(np.mean(samples.astype(np.float64) ** 2))) > 0.005

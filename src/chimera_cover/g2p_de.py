@@ -302,6 +302,9 @@ _CLOSED_CLASS: dict[str, tuple[tuple[str, int], ...]] = {
 _DE_WORD_RE = re.compile(r"'?[A-Za-zÄÖÜäöüß0-9][A-Za-zÄÖÜäöüß0-9'\-]*")
 
 
+_STRETCHED_CHAR_RE = re.compile(r"(.)\1{2,}")
+
+
 def _has_vowel_earlier(word: str, idx: int) -> bool:
     return any(ch in _SPELLING_VOWELS for ch in word[:idx])
 
@@ -394,6 +397,15 @@ def german_word_to_segments(word: str) -> list[Segment]:
 
     if clean in _CLOSED_CLASS:
         return [Segment(ipa=ipa, stress=stress) for ipa, stress in _CLOSED_CLASS[clean]]
+
+    if _STRETCHED_CHAR_RE.search(clean):
+        collapse_two = _STRETCHED_CHAR_RE.sub(r"\1\1", clean)
+        if collapse_two in _CLOSED_CLASS:
+            return [Segment(ipa=ipa, stress=stress) for ipa, stress in _CLOSED_CLASS[collapse_two]]
+        collapse_one = _STRETCHED_CHAR_RE.sub(r"\1", clean)
+        if collapse_one in _CLOSED_CLASS:
+            return [Segment(ipa=ipa, stress=stress) for ipa, stress in _CLOSED_CLASS[collapse_one]]
+        clean = collapse_one
 
     prefix = _match_inseparable_prefix(clean)
     phones: list[tuple[str, bool]] = []  # (ipa, vowel_is_reduced_ending)

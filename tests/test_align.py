@@ -680,3 +680,10 @@ def test_prepare_lyric_targets_normalizes_nfd_german_umlauts() -> None:
     assert targets[0].token_ids[0] == de_vocab["ü"]
     assert targets[1].token_ids[0] == de_vocab["ä"]
     assert targets[2].token_ids[0] == de_vocab["ö"]
+
+
+def test_prepare_lyric_targets_collapses_stretched_repeats_for_ctc_only() -> None:
+    targets = prepare_lyric_targets("yeaaaaah noooooo see all jaaaaa", EN_VOCAB, language="en")
+    assert [t.text for t in targets] == ["yeaaaaah", "noooooo", "see", "all", "jaaaaa"]
+    assert [t.normalized for t in targets] == ["YEAH", "NO", "SEE", "ALL", "JA"]
+    assert targets[1].token_ids == (EN_VOCAB["N"], EN_VOCAB["O"])

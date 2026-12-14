@@ -25,6 +25,9 @@ _TOKEN_SPLIT_RE = re.compile(r"[\s\u2010-\u2015-]+")
 _OUTER_PUNCT = ",.!?;:\"()[]{}«»„“”‚…—–~*_/\\|"
 _APOSTROPHE_TRANS = str.maketrans({"\u2019": "'", "\u2018": "'", "`": "'"})
 _APOSTROPHES = frozenset({"'", "\u2019", "\u2018", "`"})
+# Collapse 3+ repeated letters (e.g. `yeaaaaah` -> `yeah`) for CTC while keeping 2-letter
+# spellings (`see`, `all`, `ooh`) intact; raw `TargetWord.text` is preserved for G2P.
+_CTC_REPEAT_CHAR_RE = re.compile(r"(.)\1{2,}")
 
 
 class AlignmentError(RuntimeError):
@@ -101,7 +104,8 @@ def _normalize_word_chars(
     # Normalize NFD umlauts to NFC first so German vocabs match `ä/ö/ü` directly,
     # and use .lower() instead of .casefold() to preserve `ß`.
     folded = unicodedata.normalize("NFC", text).translate(_APOSTROPHE_TRANS)
-    cased = folded.upper() if is_upper else folded.lower()
+    collapsed = _CTC_REPEAT_CHAR_RE.sub(r"\1", folded)
+    cased = collapsed.upper() if is_upper else collapsed.lower()
 
     norm_chars: list[str] = []
     token_ids: list[int] = []

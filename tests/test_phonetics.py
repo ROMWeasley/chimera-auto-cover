@@ -588,3 +588,42 @@ def test_german_g2p_prefix_ch_tion_and_ends_fixes() -> None:
         syls = de.word_to_syllables(word)
         assert syls[-1].nucleus.ipa == "ə"
         assert [s.ipa for s in syls[-1].coda] == ["n", "s"]
+
+
+def test_mixed_vowel_and_cv_vocalizations_and_stretched_words() -> None:
+    en = EnglishG2P({"yeah": "Y AE1", "no": "N OW1", "feel": "F IY1 L"})
+    de = GermanG2P()
+
+    # Mixed-vowel vocalization pulses (`eehoohohohohieeeoh`, `eieio`).
+    eeh = en.word_to_syllables("eehoohohohohieeeoh")
+    assert [s.nucleus.ipa for s in eeh] == ["i", "u̝", "o", "o", "o", "i", "o"]
+    assert [s.ipa for s in eeh[1].onset] == ["ɦ"]
+    assert eeh[-1].word_end is True
+    for s in eeh:
+        validate_chimera_syllable(s)
+
+    eieio = en.word_to_syllables("eieio")
+    assert [s.nucleus.ipa for s in eieio] == ["ɛ", "i", "ɛ", "i", "o"]
+
+    # Repeated CV vocalization chains (`lalala`, `nanana`, `la-la-la`).
+    lalala = en.word_to_syllables("lalala")
+    assert len(lalala) == 3
+    assert [s.nucleus.ipa for s in lalala] == ["ɑ", "ɑ", "ɑ"]
+    assert all([seg.ipa for seg in s.onset] == ["l"] for s in lalala)
+    nanana = de.word_to_syllables("na-na-na")
+    assert len(nanana) == 3
+    assert [s.nucleus.ipa for s in nanana] == ["ɑ", "ɑ", "ɑ"]
+    assert all([seg.ipa for seg in s.onset] == ["n"] for s in nanana)
+
+    # Guard against hijacking diphthongs or normal words (`ei`, `au`, `banana`).
+    for lexical in ("ei", "au", "banana"):
+        assert parse_vocalization_syllables(lexical, language="de") is None
+        assert parse_vocalization_syllables(lexical, language="en") is None
+
+    # Stretched lexical words collapse cleanly to base word + sustained vowel.
+    assert [s.nucleus.ipa for s in en.word_to_syllables("yeaaaaah")] == ["æ"]
+    assert [s.nucleus.ipa for s in en.word_to_syllables("noooooo")] == ["oʊ"]
+    assert [s.nucleus.ipa for s in en.word_to_syllables("feeeel")] == ["i"]
+    assert [s.nucleus.ipa for s in de.word_to_syllables("jaaaaa")] == ["a"]
+    assert [s.nucleus.ipa for s in de.word_to_syllables("neeeein")] == ["aɪ"]
+    assert [s.nucleus.ipa for s in de.word_to_syllables("lieeeebe")] == ["i", "ə"]

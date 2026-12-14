@@ -326,7 +326,7 @@ def test_stage5_g2p_stretched_explosions_oov_and_blocked_melisma(
     assert score.metrics["lexicon_loaded"] is True
     assert score.metrics["oov_count"] == 2  # yeaaaaah + blorgify
     assert score.metrics["stretched_word_count"] == 1
-    assert score.metrics["stretched_syllable_explosion_count"] == 1
+    assert score.metrics["stretched_syllable_explosion_count"] == 0
     assert score.metrics["blocked_long_note_melisma_count"] == 1
 
 
