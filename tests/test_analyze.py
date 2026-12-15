@@ -19,11 +19,13 @@ from chimera_cover.analyze import (
     detect_f0_streamed,
     estimate_body_mix,
     estimate_noise_gate_dbfs,
+    estimate_span_formants_f1_f2,
     estimate_vibrato,
     estimate_vocal_formants,
     extract_acoustic_controls,
     hz_to_midi,
     load_vocal_analysis,
+    map_formants_to_monophthong,
     median_filter_voiced_f0,
     midi_to_note_name,
     repair_octave_glitches,
@@ -548,3 +550,32 @@ def test_single_pass_pressure_burst_and_high_f0_lpc_weighting() -> None:
     f3_mix, f4_mix = estimate_vocal_formants(combo, sr, ts, f0, voiced)
     assert f3_mix is not None and f3_mix < 2_650.0
     assert f4_mix is not None and f4_mix < 3_650.0
+
+
+def test_estimate_span_formants_f1_f2_and_monophthong_mapping() -> None:
+    from chimera_cover.ir import BodyMix
+
+    sr = 48_000
+    cases = [
+        ("i", [342.0, 2_322.0, 3_000.0, 3_900.0]),
+        ("e", [476.0, 2_089.0, 2_691.0, 3_750.0]),
+        ("ɛ", [580.0, 1_799.0, 2_605.0, 3_700.0]),
+        ("ɑ", [768.0, 1_333.0, 2_522.0, 3_600.0]),
+        ("ɔ", [652.0, 997.0, 2_538.0, 3_550.0]),
+        ("o", [497.0, 910.0, 2_459.0, 3_500.0]),
+        ("u̝", [345.0, 749.0, 2_258.0, 3_450.0]),
+    ]
+    male_body = BodyMix(female=0.0, child=0.0)
+    for expected_ipa, formants in cases:
+        wav = _synth_formant_vowel(160.0, formants, [60.0, 80.0, 110.0, 140.0], dur_sec=0.35, sr=sr)
+        f1_hz, f2_hz = estimate_span_formants_f1_f2(wav, sr, 0.05, 0.30)
+        assert f1_hz is not None and f2_hz is not None
+        assert f1_hz == pytest.approx(formants[0], abs=110.0)
+        assert f2_hz == pytest.approx(formants[1], abs=180.0)
+        assert map_formants_to_monophthong(f1_hz, f2_hz, body=male_body) == expected_ipa
+
+    # BodyMix shifts reference targets cleanly and missing/invalid formants fall back to "ɑ".
+    assert map_formants_to_monophthong(435.0, 2_760.0, body=BodyMix(female=1.0, child=0.0)) == "i"
+    assert map_formants_to_monophthong(None, 1_500.0) == "ɑ"
+    assert map_formants_to_monophthong(float("nan"), 1_500.0) == "ɑ"
+    assert estimate_span_formants_f1_f2(np.zeros(1_000, dtype=np.float32), sr, 0.0, 0.02) == (None, None)

@@ -834,3 +834,158 @@ def test_sustained_tail_extension_and_diphthong_coda_melisma(tmp_path: Path) -> 
     assert sr == 48_000
     assert np.all(np.isfinite(samples))
     assert float(np.sqrt(np.mean(samples.astype(np.float64) ** 2))) > 0.005
+
+
+def _synth_formant_pulse(
+    f0_hz: float,
+    formants_hz: list[float],
+    dur_sec: float,
+    *,
+    sr: int = 48_000,
+) -> np.ndarray:
+    import scipy.signal
+
+    t = np.arange(max(1, round(sr * dur_sec)), dtype=np.float64) / sr
+    n_harm = max(1, int((sr * 0.45) // f0_hz))
+    src = sum((1.0 / (k**1.15)) * np.sin(2.0 * np.pi * k * f0_hz * t) for k in range(1, n_harm + 1))
+    y = src
+    for fc, bw in zip(formants_hz, [65.0, 85.0, 120.0]):
+        r = math.exp(-math.pi * bw / sr)
+        w0 = 2.0 * math.pi * fc / sr
+        y = scipy.signal.lfilter([1.0 - 2.0 * r * math.cos(w0) + r * r], [1.0, -2.0 * r * math.cos(w0), r * r], y)
+    peak = float(np.max(np.abs(y)))
+    return ((0.30 / peak) * y if peak > 1e-9 else y).astype(np.float32)
+
+
+def test_fill_vocalizations_lpc_dips_and_cli(tmp_path: Path) -> None:
+    from chimera_cover.cli import build_parser
+    from chimera_cover.cli.cover import cover_config_from_args
+    from chimera_cover.render import render_song_ir
+
+    sr = 48_000
+    dur = 3.2
+    # [0.0..0.9] silence/word, [1.00..1.68] "i" hook, [1.68..1.72] sharp dip ("ʔ"),
+    # [1.72..2.22] "o" hook, [2.22..2.26] softer dip ("ɦ"), [2.26..2.80] "o" hook.
+    audio = np.zeros(round(sr * dur), dtype=np.float32)
+    seg1 = _synth_formant_pulse(165.0, [342.0, 2_322.0, 3_000.0], 0.68, sr=sr)
+    seg2 = _synth_formant_pulse(165.0, [497.0, 910.0, 2_459.0], 0.50, sr=sr)
+    seg3 = _synth_formant_pulse(196.0, [497.0, 910.0, 2_459.0], 0.54, sr=sr)
+    audio[round(1.00 * sr) : round(1.00 * sr) + len(seg1)] = seg1
+    audio[round(1.72 * sr) : round(1.72 * sr) + len(seg2)] = seg2
+    audio[round(2.26 * sr) : round(2.26 * sr) + len(seg3)] = seg3
+    vocals_wav = tmp_path / "vocals.wav"
+    sf.write(vocals_wav, audio, sr, subtype="FLOAT")
+
+    n_frames = round(dur * 100)
+    f0 = [0.0] * n_frames
+    conf = [0.10] * n_frames
+    rms = [-65.0] * n_frames
+    pres = [1.0] * n_frames
+
+    # Aligned word [0.15..0.55].
+    for idx in range(15, 55):
+        f0[idx], conf[idx], rms[idx], pres[idx] = 220.0, 0.95, -24.0, 8.2
+    # Unaligned wordless hook [1.00..2.80].
+    for idx in range(100, 280):
+        f0[idx] = 165.0 if idx < 224 else 196.0
+        conf[idx], rms[idx], pres[idx] = 0.92, -22.0, 8.0
+    # Sharp unvoiced dip at 1.69..1.71 -> "ʔ".
+    for idx in range(168, 172):
+        f0[idx], conf[idx], rms[idx], pres[idx] = 0.0, 0.20, -34.0, 5.4
+    # Softer voiced breathy dip at 2.23..2.25 -> "ɦ".
+    for idx in range(222, 226):
+        f0[idx], conf[idx], rms[idx], pres[idx] = 180.0, 0.85, -27.5, 6.2
+
+    analysis = VocalAnalysis(
+        source_path=str(vocals_wav),
+        duration_sec=dur,
+        sample_rate=sr,
+        hop_samples=480,
+        voiced_ratio=0.68,
+        f0_min_hz=165.0,
+        f0_max_hz=220.0,
+        f0_median_hz=165.0,
+        suggested_body=BodyMix(female=0.0, child=0.0),
+        notes=[
+            DetectedNote(start_sec=0.15, end_sec=0.55, pitch_hz=220.0, midi=57.0),
+            DetectedNote(start_sec=1.00, end_sec=2.22, pitch_hz=165.0, midi=52.0),
+            DetectedNote(start_sec=2.26, end_sec=2.80, pitch_hz=196.0, midi=55.0),
+        ],
+        frames=FrameTracks(
+            hop_samples=480,
+            f0_hz=f0,
+            pressure_cmh2o=pres,
+            tension=[0.55] * n_frames,
+            brightness=[0.28] * n_frames,
+            breathiness=[0.14] * n_frames,
+        ),
+        voicing_confidence=conf,
+        rms_dbfs=rms,
+    )
+    alignment = LyricsAlignment(
+        source_path="vocals.wav",
+        language="en",
+        model_id="wav2vec2-en",
+        duration_sec=dur,
+        words=[_word("hello", 0.15, 0.55, line_index=0)],
+        mean_confidence=0.95,
+    )
+
+    # Default (fill_vocalizations=False) leaves only the aligned phrase.
+    base_res = build_song_ir(analysis, alignment)
+    assert base_res.phrase_count == 1
+    assert base_res.word_count == 1
+
+    # Enabled (fill_vocalizations=True) preserves aligned phrase/words and fills [1.00..2.80].
+    fill_res = build_song_ir(analysis, alignment, config=PlanConfig(fill_vocalizations=True))
+    assert fill_res.word_count == 1
+    assert fill_res.song_ir.words == base_res.song_ir.words
+    assert fill_res.song_ir.phrases[0] == base_res.song_ir.phrases[0]
+    assert fill_res.phrase_count == 2
+
+    hook_phrase = fill_res.song_ir.phrases[1]
+    assert hook_phrase.t0_sec == pytest.approx(1.00, abs=0.02)
+    onsets = [seg.ipa for n in hook_phrase.notes for seg in n.syl.onset]
+    nuclei = [n.syl.nucleus.ipa for n in hook_phrase.notes]
+    assert "ʔ" in onsets
+    assert "ɦ" in onsets
+    assert "i" in nuclei
+    assert "o" in nuclei
+    for note in hook_phrase.notes:
+        validate_chimera_syllable(note.syl)
+
+    out_wav = tmp_path / "filled_hook.wav"
+    render_song_ir(fill_res.song_ir, out_wav)
+    rendered, out_sr = sf.read(out_wav, dtype="float32")
+    assert out_sr == 48_000
+    assert np.all(np.isfinite(rendered))
+    hook_slice = rendered[round(1.10 * out_sr) : round(2.70 * out_sr)]
+    assert float(np.sqrt(np.mean(hook_slice.astype(np.float64) ** 2))) > 0.005
+
+    # CLI plan + cover --fill-vocalizations flag wiring + validation.
+    analysis_json = save_vocal_analysis(analysis, tmp_path / "vocal_analysis.json")
+    alignment_json = save_alignment(alignment, tmp_path / "alignment.json")
+    cli_ir_path = tmp_path / "cli_song_ir.json"
+    rc = cli_main(
+        [
+            "--quiet",
+            "plan",
+            str(analysis_json),
+            str(alignment_json),
+            str(tmp_path),
+            "--out",
+            str(cli_ir_path),
+            "--fill-vocalizations",
+        ]
+    )
+    assert rc == 0
+    assert len(load_song_ir(cli_ir_path).phrases) == 2
+
+    cover_args = build_parser().parse_args(
+        ["cover", str(vocals_wav), "-w", str(tmp_path), "--fill-vocalizations"]
+    )
+    cover_cfg = cover_config_from_args(cover_args)
+    assert cover_cfg.synthesize.plan.fill_vocalizations is True
+
+    with pytest.raises(ValueError, match="fill_vocalizations"):
+        PlanConfig(fill_vocalizations="yes").validate()  # type: ignore[arg-type]

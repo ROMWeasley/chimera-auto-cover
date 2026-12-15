@@ -90,6 +90,11 @@ def register_cover_subparser(
     )
     cover_p.add_argument("--models-dir", type=Path, default=None, help="Override local model cache directory")
     cover_p.add_argument("--no-tele", action="store_true", help="Disable CHIMERA .tele motion telemetry export")
+    cover_p.add_argument(
+        "--fill-vocalizations",
+        action="store_true",
+        help="Auto-fill unaligned wordless melodic hooks via LPC F1/F2 vowel estimation",
+    )
     cover_p.add_argument("--threads", type=int, default=2, help="CPU intra-op threads (1-4)")
     cover_p.add_argument("--no-cache", action="store_true", help="Ignore cached stage artifacts and re-run all stages")
     cover_p.add_argument(
@@ -293,6 +298,7 @@ def cover_config_from_args(args: argparse.Namespace) -> CoverConfig:
         child=args.child,
         epilarynx=args.epilarynx,
         semitones=args.semitones,
+        fill_vocalizations=bool(getattr(args, "fill_vocalizations", False)),
     )
     remix_cfg = RemixConfig(
         mix=mix_cfg,

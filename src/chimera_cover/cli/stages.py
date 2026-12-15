@@ -189,6 +189,11 @@ def register_stage_subparsers(
         action="store_true",
         help="Fail instead of falling back to MIT rules if cmudict-en is not installed",
     )
+    plan_p.add_argument(
+        "--fill-vocalizations",
+        action="store_true",
+        help="Auto-fill unaligned wordless melodic hooks via LPC F1/F2 vowel estimation",
+    )
 
 
 def print_separation_summary(ui: TerminalUI, res: SeparationResult) -> None:
@@ -600,6 +605,7 @@ def handle_plan(args: argparse.Namespace, ui: TerminalUI) -> int:
         downbeat_sec=args.downbeat,
         phrase_gap_sec=args.phrase_gap,
         require_dict=bool(args.require_dict),
+        fill_vocalizations=bool(getattr(args, "fill_vocalizations", False)),
     )
     res = plan_song_ir_files(
         args.analysis_json,

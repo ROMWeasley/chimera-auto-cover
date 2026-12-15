@@ -6,11 +6,23 @@ import json
 import math
 import statistics
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+import numpy as np
+
+from chimera_cover._audio import read_wav_mono
 from chimera_cover.align import AlignedWord, LyricsAlignment, load_alignment
-from chimera_cover.analyze import VocalAnalysis, hz_to_midi, load_vocal_analysis
+from chimera_cover.analyze import (
+    DEFAULT_VOCALIZATION_VOWEL_IPA,
+    AnalysisError,
+    VocalAnalysis,
+    estimate_span_formants_f1_f2,
+    hz_to_midi,
+    load_vocal_analysis,
+    map_formants_to_monophthong,
+)
 from chimera_cover.g2p_de import GermanG2P
 from chimera_cover.g2p_en import EnglishG2P, load_cmudict
 from chimera_cover.ingest import IngestError, _validate_input_file
@@ -35,6 +47,8 @@ from chimera_cover.phonetics import (
     CHIMERA_NUCLEI,
     CHIMERA_VOWELS,
     SUPPORTED_G2P_LANGUAGES,
+    VOCALIZATION_GLOTTAL_FRICATIVE_DUR_SEC,
+    VOCALIZATION_GLOTTAL_STOP_DUR_SEC,
     is_vocalization_word,
 )
 from chimera_cover.pitch import FORMANT_SEMITONE_SCALE_EXP, estimate_body_mix
@@ -91,6 +105,22 @@ MAX_MIDI = 108.0
 DEFAULT_FALLBACK_MIDI = 60.0
 MAX_ANALYSIS_JSON_BYTES = 64 * 1024 * 1024
 MAX_ALIGNMENT_JSON_BYTES = 16 * 1024 * 1024
+
+VOCALIZATION_MIN_SPAN_SEC = 0.45
+VOCALIZATION_MIN_SUBSPAN_SEC = 0.14
+VOCALIZATION_BOUNDARY_CLEARANCE_SEC = 0.12
+VOCALIZATION_MIN_VOICED_FRAC = 0.70
+VOCALIZATION_MIN_CONFIDENCE = 0.65
+VOCALIZATION_MIN_RMS_DBFS = -46.0
+VOCALIZATION_MIN_PRESSURE_CMH2O = 5.0
+VOCALIZATION_MAX_BRIDGE_GAP_SEC = 0.05
+VOCALIZATION_DIP_WINDOW_SEC = 0.40
+VOCALIZATION_DIP_PROMINENCE_DB = 4.5
+VOCALIZATION_PRESSURE_DIP_CMH2O = 1.2
+VOCALIZATION_DIP_MIN_SEP_SEC = 0.16
+VOCALIZATION_GLOTTAL_STOP_DROP_DB = 7.0
+VOCALIZATION_GLOTTAL_STOP_PRESSURE_DROP_CMH2O = 2.2
+VOCALIZATION_GLOTTAL_STOP_CONF_MAX = 0.45
 
 # Baseline consonant durations (seconds) mirrored from CHIMERA `inventory.rs` before 0.8x sung scaling.
 _CHIMERA_CONSONANT_DUR_SEC: dict[str, float] = {
@@ -159,6 +189,7 @@ class PlanConfig:
     phrase_gap_sec: float = DEFAULT_PHRASE_GAP_SEC
     line_break_gap_sec: float = DEFAULT_LINE_BREAK_GAP_SEC
     require_dict: bool = False
+    fill_vocalizations: bool = False
 
     def validate(self) -> None:
         if self.language is not None:
@@ -187,6 +218,10 @@ class PlanConfig:
         _require_nonneg(self.line_break_gap_sec, "line_break_gap_sec")
         if not isinstance(self.require_dict, bool):
             raise ValueError(f"require_dict must be a bool, got {type(self.require_dict).__name__}")
+        if not isinstance(self.fill_vocalizations, bool):
+            raise ValueError(
+                f"fill_vocalizations must be a bool, got {type(self.fill_vocalizations).__name__}"
+            )
 
 
 @dataclass(slots=True)
@@ -707,6 +742,244 @@ def split_melisma_notes(
     return notes_out
 
 
+def detect_unaligned_melodic_spans(
+    analysis: VocalAnalysis,
+    occupied_intervals: Sequence[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    """Detect sustained high-confidence voiced melodic spans outside occupied_intervals."""
+    f0_track = analysis.frames.f0_hz
+    if not f0_track:
+        return []
+
+    n = len(f0_track)
+    hop_sec = _frame_hop_sec(analysis)
+    f0 = np.asarray(f0_track, dtype=np.float64)
+    voiced = np.isfinite(f0) & (f0 > 0.0)
+    active = voiced.copy()
+
+    conf_arr: np.ndarray | None = None
+    if len(analysis.voicing_confidence) == n:
+        conf_arr = np.asarray(analysis.voicing_confidence, dtype=np.float64)
+        active &= conf_arr >= VOCALIZATION_MIN_CONFIDENCE
+    if len(analysis.rms_dbfs) == n:
+        rms_arr = np.asarray(analysis.rms_dbfs, dtype=np.float64)
+        active &= rms_arr >= VOCALIZATION_MIN_RMS_DBFS
+    if analysis.frames.pressure_cmh2o is not None and len(analysis.frames.pressure_cmh2o) == n:
+        pres_arr = np.asarray(analysis.frames.pressure_cmh2o, dtype=np.float64)
+        active &= pres_arr >= VOCALIZATION_MIN_PRESSURE_CMH2O
+
+    for start_sec, end_sec in occupied_intervals:
+        lo = max(0, int(math.floor(max(0.0, start_sec - VOCALIZATION_BOUNDARY_CLEARANCE_SEC) / hop_sec)))
+        hi = min(n, int(math.ceil((end_sec + VOCALIZATION_BOUNDARY_CLEARANCE_SEC) / hop_sec)))
+        if hi > lo:
+            active[lo:hi] = False
+
+    if not np.any(active):
+        return []
+
+    # Bridge brief <= 50 ms frame dropouts so dip segmentation handles intra-phrase pulses.
+    bridge_frames = max(0, int(round(VOCALIZATION_MAX_BRIDGE_GAP_SEC / hop_sec)))
+    if bridge_frames > 0:
+        true_idx = np.flatnonzero(active)
+        for a, b in zip(true_idx[:-1], true_idx[1:]):
+            if 1 < (b - a) <= bridge_frames + 1:
+                active[a + 1 : b] = True
+        for start_sec, end_sec in occupied_intervals:
+            lo = max(0, int(math.floor(max(0.0, start_sec - VOCALIZATION_BOUNDARY_CLEARANCE_SEC) / hop_sec)))
+            hi = min(n, int(math.ceil((end_sec + VOCALIZATION_BOUNDARY_CLEARANCE_SEC) / hop_sec)))
+            if hi > lo:
+                active[lo:hi] = False
+
+    padded = np.concatenate(([False], active, [False]))
+    diff = np.diff(padded.astype(np.int8))
+    starts = np.flatnonzero(diff == 1)
+    ends = np.flatnonzero(diff == -1)
+
+    spans: list[tuple[float, float]] = []
+    for s_i, e_i in zip(starts, ends):
+        s_sec = round(float(s_i) * hop_sec, 4)
+        e_sec = round(min(analysis.duration_sec, float(e_i) * hop_sec), 4)
+        if (e_sec - s_sec) < VOCALIZATION_MIN_SPAN_SEC:
+            continue
+        voiced_frac = float(np.mean(voiced[s_i:e_i]))
+        if voiced_frac < VOCALIZATION_MIN_VOICED_FRAC:
+            continue
+        if conf_arr is not None and float(np.median(conf_arr[s_i:e_i])) < VOCALIZATION_MIN_CONFIDENCE:
+            continue
+        spans.append((s_sec, e_sec))
+    return spans
+
+
+def segment_vocalization_dips(
+    analysis: VocalAnalysis,
+    start_sec: float,
+    end_sec: float,
+) -> list[tuple[float, float, str | None]]:
+    """Segment a melodic span at interior energy dips, tagging glottal stop 'ʔ' or breathy 'ɦ'."""
+    if end_sec <= start_sec:
+        return []
+    f0_track = analysis.frames.f0_hz
+    if not f0_track:
+        return [(round(start_sec, 4), round(end_sec, 4), None)]
+
+    n = len(f0_track)
+    hop_sec = _frame_hop_sec(analysis)
+    lo = max(0, int(round(start_sec / hop_sec)))
+    hi = min(n, int(round(end_sec / hop_sec)))
+    if (hi - lo) < 5:
+        return [(round(start_sec, 4), round(end_sec, 4), None)]
+
+    if len(analysis.rms_dbfs) == n:
+        contour = np.asarray(analysis.rms_dbfs[lo:hi], dtype=np.float64)
+        prominence = VOCALIZATION_DIP_PROMINENCE_DB
+        stop_drop = VOCALIZATION_GLOTTAL_STOP_DROP_DB
+    elif analysis.frames.pressure_cmh2o is not None and len(analysis.frames.pressure_cmh2o) == n:
+        contour = np.asarray(analysis.frames.pressure_cmh2o[lo:hi], dtype=np.float64)
+        prominence = VOCALIZATION_PRESSURE_DIP_CMH2O
+        stop_drop = VOCALIZATION_GLOTTAL_STOP_PRESSURE_DROP_CMH2O
+    else:
+        return [(round(start_sec, 4), round(end_sec, 4), None)]
+
+    smoothed = np.convolve(np.pad(contour, 1, mode="edge"), np.ones(3) / 3.0, mode="valid")
+    half_win = max(3, int(round(VOCALIZATION_DIP_WINDOW_SEC / hop_sec)))
+    conf_track = analysis.voicing_confidence if len(analysis.voicing_confidence) == n else None
+
+    candidates: list[tuple[float, float, str]] = []
+    for k in range(1, len(smoothed) - 1):
+        if smoothed[k] <= smoothed[k - 1] and smoothed[k] <= smoothed[k + 1]:
+            left_peak = float(np.max(smoothed[max(0, k - half_win) : k]))
+            right_peak = float(np.max(smoothed[k + 1 : min(len(smoothed), k + half_win + 1)]))
+            drop = min(left_peak, right_peak) - float(smoothed[k])
+            t_cut = round(start_sec + k * hop_sec, 4)
+            if (
+                drop >= prominence
+                and (t_cut - start_sec) >= VOCALIZATION_MIN_SUBSPAN_SEC
+                and (end_sec - t_cut) >= VOCALIZATION_MIN_SUBSPAN_SEC
+            ):
+                abs_idx = lo + k
+                dip_conf = conf_track[abs_idx] if conf_track is not None else 1.0
+                dip_unvoiced = not math.isfinite(f0_track[abs_idx]) or f0_track[abs_idx] <= 0.0
+                onset_ipa = (
+                    "ʔ"
+                    if (drop >= stop_drop or dip_conf < VOCALIZATION_GLOTTAL_STOP_CONF_MAX or dip_unvoiced)
+                    else "ɦ"
+                )
+                candidates.append((drop, t_cut, onset_ipa))
+
+    # Accept deepest dips first so shallow adjacent ripples cannot shadow a true glottal boundary.
+    accepted: list[tuple[float, str]] = []
+    for _drop, t_cut, onset_ipa in sorted(candidates, key=lambda item: (-item[0], item[1])):
+        if all(abs(t_cut - prev_t) >= VOCALIZATION_DIP_MIN_SEP_SEC for prev_t, _ in accepted):
+            accepted.append((t_cut, onset_ipa))
+    accepted.sort(key=lambda item: item[0])
+
+    bounds = [round(start_sec, 4), *(t_cut for t_cut, _ in accepted), round(end_sec, 4)]
+    onsets: list[str | None] = [None, *(ipa for _, ipa in accepted)]
+    return [
+        (a, b, onset_ipa)
+        for a, b, onset_ipa in zip(bounds[:-1], bounds[1:], onsets, strict=True)
+        if (b - a) >= MIN_SYLLABLE_FLOOR_SEC
+    ]
+
+
+def _load_optional_vocals_mono(
+    analysis: VocalAnalysis,
+    vocals_path: str | Path | None,
+) -> tuple[np.ndarray, int] | None:
+    """Load vocal WAV audio when available on disk; return None for synthetic-only analyses."""
+    candidates: list[Path] = []
+    if vocals_path is not None:
+        candidates.append(Path(vocals_path))
+    if analysis.source_path:
+        candidates.append(Path(analysis.source_path))
+
+    for cand in candidates:
+        try:
+            resolved = _validate_input_file(cand)
+        except IngestError:
+            continue
+        try:
+            return read_wav_mono(resolved, error_cls=AnalysisError)
+        except (AnalysisError, OSError):
+            continue
+    return None
+
+
+def plan_unaligned_vocalization_phrases(
+    analysis: VocalAnalysis,
+    occupied_intervals: Sequence[tuple[float, float]],
+    *,
+    semitones: float = 0.0,
+    vocals_path: str | Path | None = None,
+) -> tuple[list[Phrase], int]:
+    """Build melodic CHIMERA phrases for unaligned wordless vocal hooks via LPC F1/F2 vowels."""
+    spans = detect_unaligned_melodic_spans(analysis, occupied_intervals)
+    if not spans:
+        return [], 0
+
+    vocals_audio = _load_optional_vocals_mono(analysis, vocals_path)
+    phrases: list[Phrase] = []
+    added_syllables = 0
+
+    for span_start, span_end in spans:
+        sub_spans = segment_vocalization_dips(analysis, span_start, span_end)
+        if not sub_spans:
+            continue
+        phrase_t0 = round(sub_spans[0][0], 4)
+        cursor = phrase_t0
+        notes: list[SungNote] = []
+
+        for idx, (sub_start, sub_end, onset_ipa) in enumerate(sub_spans):
+            sub_dur = round(max(MIN_SYLLABLE_FLOOR_SEC, sub_end - cursor), 4)
+            if cursor + sub_dur > span_end + 1e-4:
+                sub_dur = round(max(MIN_SYLLABLE_FLOOR_SEC, span_end - cursor), 4)
+            if vocals_audio is not None:
+                mono, sr = vocals_audio
+                f1_hz, f2_hz = estimate_span_formants_f1_f2(mono, sr, sub_start, sub_end)
+                vowel_ipa = map_formants_to_monophthong(
+                    f1_hz,
+                    f2_hz,
+                    body=analysis.suggested_body,
+                    default_ipa=DEFAULT_VOCALIZATION_VOWEL_IPA,
+                )
+            else:
+                vowel_ipa = DEFAULT_VOCALIZATION_VOWEL_IPA
+
+            if onset_ipa == "ʔ":
+                onset = [Segment(ipa="ʔ", dur=VOCALIZATION_GLOTTAL_STOP_DUR_SEC)]
+            elif onset_ipa == "ɦ":
+                onset = [Segment(ipa="ɦ", dur=VOCALIZATION_GLOTTAL_FRICATIVE_DUR_SEC)]
+            else:
+                onset = []
+
+            syl = Syllable(
+                text="~",
+                onset=onset,
+                nucleus=Segment(ipa=vowel_ipa, stress=1 if idx == 0 else 0),
+                coda=[],
+                word_end=idx == len(sub_spans) - 1,
+                phrase_end=False,
+                onset_share=DEFAULT_ONSET_SHARE if (notes and onset) else None,
+            )
+            emitted = split_melisma_notes(
+                syl,
+                cursor,
+                sub_dur,
+                analysis,
+                semitones=semitones,
+                allow_melisma=True,
+            )
+            notes.extend(emitted)
+            cursor = round(cursor + sum(n.beats for n in emitted), 4)
+            added_syllables += len(emitted)
+
+        if notes:
+            notes[-1].syl.phrase_end = True
+            phrases.append(Phrase(t0_sec=phrase_t0, vibrato_cents=0.0, notes=notes))
+
+    return phrases, added_syllables
+
+
 def build_song_ir(
     analysis: VocalAnalysis,
     alignment: LyricsAlignment,
@@ -714,6 +987,7 @@ def build_song_ir(
     config: PlanConfig | None = None,
     models_dir: str | Path | None = None,
     dict_path: str | Path | None = None,
+    vocals_path: str | Path | None = None,
 ) -> PlanResult:
     """Combine VocalAnalysis, LyricsAlignment, and EN/DE G2P into a validated SongIR v1."""
     t0 = time.monotonic()
@@ -893,6 +1167,22 @@ def build_song_ir(
                     )
                 )
 
+    if cfg.fill_vocalizations:
+        occupied = [
+            (p.t0_sec, round(p.t0_sec + sum(n.beats for n in p.notes), 4))
+            for p in phrases
+        ]
+        voc_phrases, voc_syllables = plan_unaligned_vocalization_phrases(
+            analysis,
+            occupied,
+            semitones=cfg.semitones,
+            vocals_path=vocals_path,
+        )
+        if voc_phrases:
+            phrases.extend(voc_phrases)
+            phrases.sort(key=lambda p: p.t0_sec)
+            total_syllables += voc_syllables
+
     est_bpm, est_downbeat = estimate_tempo(analysis, alignment)
     bpm = cfg.bpm if cfg.bpm is not None else est_bpm
     downbeat_sec = cfg.downbeat_sec if cfg.downbeat_sec is not None else est_downbeat
@@ -996,16 +1286,27 @@ def plan_song_ir_files(
     config: PlanConfig | None = None,
     models_dir: str | Path | None = None,
     dict_path: str | Path | None = None,
+    vocals_path: str | Path | None = None,
 ) -> PlanResult:
     """Load vocal_analysis.json + alignment.json, build SongIR v1, and optionally save it."""
     analysis = _load_bounded_analysis(analysis_path)
     alignment = _load_bounded_alignment(alignment_path)
+    resolved_vocals: str | Path | None = vocals_path
+    if resolved_vocals is None:
+        search_dirs = [Path(work_dir)] if work_dir is not None else []
+        search_dirs.append(Path(analysis_path).parent)
+        for base_dir in search_dirs:
+            cand = base_dir / "vocals.wav"
+            if cand.is_file():
+                resolved_vocals = cand
+                break
     result = build_song_ir(
         analysis,
         alignment,
         config=config,
         models_dir=models_dir,
         dict_path=dict_path,
+        vocals_path=resolved_vocals,
     )
 
     dest: Path | None = None

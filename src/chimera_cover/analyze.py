@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import scipy.linalg
 import scipy.signal
 from swift_f0 import (
     FMAX as SWIFT_F0_MAX,
@@ -52,6 +53,10 @@ from chimera_cover.pitch import (
     DEFAULT_CONFIDENCE_THRESHOLD,
     DEFAULT_FMAX_HZ,
     DEFAULT_FMIN_HZ,
+    LPC_MAX_BW_HZ,
+    LPC_PRE_EMPHASIS,
+    LPC_SAMPLE_RATE_HZ,
+    LPC_WINDOW_SEC,
     MICRO_GAP_MAX_SEC,
     clean_raw_f0_track,
     compute_frame_rms_dbfs,
@@ -83,6 +88,33 @@ ENV_RELEASE_TAU_SEC = 0.070
 DEFAULT_TENSION = 0.55
 DEFAULT_BRIGHTNESS = 0.25
 DEFAULT_BREATHINESS = 0.15
+
+# Order-10 LPC at 10 kHz avoids F1 harmonic splitting across higher singing pitches.
+LPC_F1_F2_ORDER = 10
+LPC_F1_F2_HOP_SAMPLES = 100
+LPC_F1_F2_MIN_VALID_FRAMES = 2
+LPC_F1_F2_MERGE_SEP_HZ = 150.0
+LPC_F1_MIN_HZ = 230.0
+LPC_F1_MAX_HZ = 1_150.0
+LPC_F2_MIN_HZ = 600.0
+LPC_F2_MAX_HZ = 3_100.0
+LPC_F1_F2_MIN_SEP_HZ = 220.0
+LPC_F1_F2_POLE_MAX_HZ = 3_400.0
+DEFAULT_VOCALIZATION_VOWEL_IPA = "ɑ"
+
+# Calibrated (F1, F2) Hz anchors (male, female, child) from CHIMERA `vowel_data.rs`.
+VOCALIZATION_MONOPHTHONG_REFS: dict[
+    str, tuple[tuple[float, float], tuple[float, float], tuple[float, float]]
+] = {
+    "i": ((342.0, 2322.0), (437.0, 2761.0), (452.0, 3081.0)),
+    "e": ((476.0, 2089.0), (536.0, 2530.0), (564.0, 2656.0)),
+    "ɛ": ((580.0, 1799.0), (731.0, 2058.0), (749.0, 2267.0)),
+    "a": ((780.0, 1450.0), (912.6, 1740.0), (1014.0, 1928.5)),
+    "ɑ": ((768.0, 1333.0), (936.0, 1551.0), (1002.0, 1688.0)),
+    "ɔ": ((652.0, 997.0), (781.0, 1136.0), (803.0, 1210.0)),
+    "o": ((497.0, 910.0), (555.0, 1035.0), (597.0, 1137.0)),
+    "u̝": ((345.0, 749.0), (385.0, 860.0), (448.5, 996.2)),
+}
 
 
 class AnalysisError(RuntimeError):
@@ -540,6 +572,135 @@ def build_vocalise_song_ir(
     )
     ir.validate()
     return ir
+
+
+def estimate_span_formants_f1_f2(
+    mono: np.ndarray,
+    sample_rate: int,
+    start_sec: float,
+    end_sec: float,
+) -> tuple[float | None, float | None]:
+    """Estimate median lower vocal-tract formants (F1, F2 in Hz) on [start_sec, end_sec] via 10 kHz LPC."""
+    if mono.ndim != 1 or mono.size == 0 or sample_rate <= 0 or end_sec <= start_sec:
+        return None, None
+
+    lo = max(0, int(math.floor(start_sec * sample_rate)))
+    hi = min(mono.size, int(math.ceil(end_sec * sample_rate)))
+    min_in_samples = max(16, int(round(LPC_WINDOW_SEC * sample_rate)))
+    if hi - lo < min_in_samples:
+        return None, None
+
+    g = math.gcd(sample_rate, LPC_SAMPLE_RATE_HZ)
+    up = LPC_SAMPLE_RATE_HZ // g
+    down = sample_rate // g
+    seg_10k = scipy.signal.resample_poly(
+        mono[lo:hi].astype(np.float64, copy=False),
+        up,
+        down,
+    )
+    win_len = int(round(LPC_WINDOW_SEC * LPC_SAMPLE_RATE_HZ))
+    if seg_10k.size < win_len:
+        return None, None
+
+    win = scipy.signal.windows.hann(win_len, sym=False)
+    f1_vals: list[float] = []
+    f2_vals: list[float] = []
+
+    for offset in range(0, seg_10k.size - win_len + 1, LPC_F1_F2_HOP_SAMPLES):
+        seg = seg_10k[offset : offset + win_len]
+        frame = np.empty_like(seg)
+        frame[0] = seg[0]
+        frame[1:] = seg[1:] - LPC_PRE_EMPHASIS * seg[:-1]
+        frame *= win
+
+        r = np.correlate(frame, frame, mode="full")[win_len - 1 : win_len + LPC_F1_F2_ORDER]
+        if r[0] <= 1e-12:
+            continue
+        r0 = r.copy()
+        r0[0] *= 1.0 + 1e-6
+        try:
+            a_rest = scipy.linalg.solve_toeplitz(r0[:LPC_F1_F2_ORDER], -r0[1 : LPC_F1_F2_ORDER + 1])
+        except (np.linalg.LinAlgError, ValueError):
+            continue
+
+        coeffs = np.concatenate(([1.0], a_rest))
+        if not np.all(np.isfinite(coeffs)):
+            continue
+        roots = np.roots(coeffs)
+        roots = roots[np.imag(roots) > 0.0]
+        if roots.size == 0:
+            continue
+
+        mags = np.abs(roots)
+        angs = np.arctan2(np.imag(roots), np.real(roots))
+        freqs = angs * (LPC_SAMPLE_RATE_HZ / (2.0 * math.pi))
+        bws = -(LPC_SAMPLE_RATE_HZ / math.pi) * np.log(np.clip(mags, 1e-9, 0.999999))
+        keep = (
+            (mags > 0.5)
+            & (mags < 1.0)
+            & (bws <= LPC_MAX_BW_HZ)
+            & (freqs >= LPC_F1_MIN_HZ - 10.0)
+            & (freqs <= LPC_F1_F2_POLE_MAX_HZ)
+        )
+        if not np.any(keep):
+            continue
+
+        merged: list[tuple[float, float]] = []
+        for freq, bw in sorted(zip(freqs[keep].tolist(), bws[keep].tolist())):
+            if merged and (freq - merged[-1][0]) < LPC_F1_F2_MERGE_SEP_HZ:
+                if bw < merged[-1][1]:
+                    merged[-1] = (freq, bw)
+            else:
+                merged.append((freq, bw))
+
+        cand = [f for f, _ in merged if LPC_F1_MIN_HZ <= f <= LPC_F2_MAX_HZ]
+        if (
+            len(cand) >= 2
+            and LPC_F1_MIN_HZ <= cand[0] <= LPC_F1_MAX_HZ
+            and LPC_F2_MIN_HZ <= cand[1] <= LPC_F2_MAX_HZ
+            and (cand[1] - cand[0]) >= LPC_F1_F2_MIN_SEP_HZ
+        ):
+            f1_vals.append(cand[0])
+            f2_vals.append(cand[1])
+
+    if len(f1_vals) < LPC_F1_F2_MIN_VALID_FRAMES:
+        return None, None
+    return float(np.median(f1_vals)), float(np.median(f2_vals))
+
+
+def map_formants_to_monophthong(
+    f1_hz: float | None,
+    f2_hz: float | None,
+    *,
+    body: BodyMix | None = None,
+    default_ipa: str = DEFAULT_VOCALIZATION_VOWEL_IPA,
+) -> str:
+    """Map (F1, F2) Hz to the nearest calibrated CHIMERA monophthong in log-formant space."""
+    if (
+        f1_hz is None
+        or f2_hz is None
+        or not math.isfinite(f1_hz)
+        or not math.isfinite(f2_hz)
+        or f1_hz <= 0.0
+        or f2_hz <= 0.0
+    ):
+        return default_ipa
+
+    b = body if body is not None else BodyMix()
+    male_w = (1.0 - b.child) * (1.0 - b.female)
+    female_w = (1.0 - b.child) * b.female
+    child_w = b.child
+
+    best_ipa = default_ipa
+    best_dist = math.inf
+    for ipa, (male_f, female_f, child_f) in VOCALIZATION_MONOPHTHONG_REFS.items():
+        ref_f1 = male_w * male_f[0] + female_w * female_f[0] + child_w * child_f[0]
+        ref_f2 = male_w * male_f[1] + female_w * female_f[1] + child_w * child_f[1]
+        dist = math.log2(f1_hz / ref_f1) ** 2 + math.log2(f2_hz / ref_f2) ** 2
+        if dist < best_dist:
+            best_dist = dist
+            best_ipa = ipa
+    return best_ipa
 
 
 def analyze_vocals(
