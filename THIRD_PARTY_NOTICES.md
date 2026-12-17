@@ -131,3 +131,14 @@ Repository: https://github.com/csteinmetz1/pyloudnorm
 License: MIT
 
 Loudness metering and LUFS normalization in post-DSP mixing use `pyloudnorm` (ITU-R BS.1770-4 integrated loudness implementation by Christian Steinmetz).
+
+---
+
+## Web Studio Backend (`fastapi`, `starlette`, `pydantic`, `uvicorn`, `httpx`)
+
+The local `127.0.0.1` Web Studio backend and test suite use the following permissively licensed Python packages:
+
+- **FastAPI (`fastapi`):** MIT (`https://github.com/fastapi/fastapi`)
+- **Starlette (`starlette`) & HTTPX (`httpx`, dev test client):** BSD-3-Clause (`https://github.com/encode/starlette`, `https://github.com/encode/httpx`)
+- **Pydantic (`pydantic` / `pydantic-core`):** MIT (`https://github.com/pydantic/pydantic`)
+- **Uvicorn (`uvicorn`):** BSD-3-Clause (`https://github.com/encode/uvicorn`)

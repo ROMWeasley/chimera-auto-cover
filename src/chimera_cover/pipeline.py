@@ -75,6 +75,8 @@ from chimera_cover.transcribe import (
 )
 
 _SUPPORTED_COVER_LANGUAGES = frozenset({"en", "de", "auto"})
+PIPELINE_STAGES = ("ingest", "separate", "analyze", "transcribe", "align", "plan", "render", "mix", "remux")
+_PREPARE_STAGE_INDEX = {name: i for i, name in enumerate(PIPELINE_STAGES[:5])}
 
 __all__ = [
     "CACHE_FILENAME",
@@ -82,6 +84,7 @@ __all__ = [
     "CoverConfig",
     "CoverResult",
     "DEFAULT_WORKER_TIMEOUT_SEC",
+    "PIPELINE_STAGES",
     "PipelineCancelledError",
     "PipelineError",
     "PipelineEvent",
@@ -90,6 +93,7 @@ __all__ = [
     "PrepareResult",
     "RemixConfig",
     "RemixResult",
+    "StageRunResult",
     "SynthesizeConfig",
     "SynthesizeResult",
     "WORKER_LRU_CACHE_CAPACITY",
@@ -100,6 +104,7 @@ __all__ = [
     "prepare_cover",
     "remix_cover",
     "run_cover_pipeline",
+    "run_stage",
     "synthesize_cover",
     "trim_process_memory",
 ]
@@ -205,6 +210,7 @@ class PreflightReport:
 
     required_models: tuple[str, ...]
     warnings: tuple[str, ...] = ()
+    missing_models: tuple[str, ...] = ()
 
 
 @dataclass(slots=True)
@@ -268,6 +274,36 @@ class CoverResult:
     elapsed_sec: float = 0.0
 
 
+@dataclass(slots=True)
+class StageRunResult:
+    """Summary returned after running the pipeline up through a single target stage."""
+
+    work_dir: Path
+    target_stage: str
+    cached_stages: tuple[str, ...] = ()
+    resolved_language: str | None = None
+    warnings: tuple[str, ...] = ()
+    elapsed_sec: float = 0.0
+
+
+class _StageStopReached(Exception):
+    """Internal control-flow signal when a stage-limited run finishes its target stage."""
+
+    def __init__(
+        self,
+        stage: str,
+        cached_stages: list[str],
+        *,
+        resolved_language: str | None = None,
+        warnings: tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(stage)
+        self.stage = stage
+        self.cached_stages = tuple(cached_stages)
+        self.resolved_language = resolved_language
+        self.warnings = warnings
+
+
 def _emit(
     on_event: Callable[[PipelineEvent], None] | None,
     kind: EventKind,
@@ -310,18 +346,29 @@ def _resolve_align_model_id(language: str, align_model: str | None) -> str:
     raise AlignmentError(f"unsupported alignment language: {language!r}")
 
 
-def _check_required_models(model_ids: Sequence[str], *, models_dir: Path | None) -> tuple[str, ...]:
+def _collect_model_statuses(
+    model_ids: Sequence[str],
+    *,
+    models_dir: Path | None,
+) -> tuple[tuple[str, ...], tuple[str, ...], list[str]]:
     checked: list[str] = []
-    missing: list[str] = []
+    missing_ids: list[str] = []
+    missing_labels: list[str] = []
     for model_id in dict.fromkeys(model_ids):
         checked.append(model_id)
         status, _ = model_local_status(model_id, models_dir=models_dir)
         if status != "installed":
-            missing.append(f"{model_id} ({status})")
-    if missing:
-        cmds = " && ".join(f"chimera-cover models download {m.split(' ', 1)[0]}" for m in missing)
-        raise ModelError(f"required local model(s) not installed: {', '.join(missing)}; run: {cmds}")
-    return tuple(checked)
+            missing_ids.append(model_id)
+            missing_labels.append(f"{model_id} ({status})")
+    return tuple(checked), tuple(missing_ids), missing_labels
+
+
+def _check_required_models(model_ids: Sequence[str], *, models_dir: Path | None) -> tuple[str, ...]:
+    checked, _missing_ids, missing_labels = _collect_model_statuses(model_ids, models_dir=models_dir)
+    if missing_labels:
+        cmds = " && ".join(f"chimera-cover models download {m.split(' ', 1)[0]}" for m in missing_labels)
+        raise ModelError(f"required local model(s) not installed: {', '.join(missing_labels)}; run: {cmds}")
+    return checked
 
 
 def _validate_stage_model_id(model_id: str, expected_stage: str) -> None:
@@ -347,23 +394,34 @@ def _resolve_effective_dereverb(dereverb_req: str | None, *, models_dir: Path | 
     )
 
 
-def preflight_prepare(config: PrepareConfig | None = None, *, check_tools: bool = True) -> PreflightReport:
+def preflight_prepare(
+    config: PrepareConfig | None = None,
+    *,
+    check_tools: bool = True,
+    stop_after: str | None = None,
+    raise_on_missing: bool = True,
+) -> PreflightReport:
     """Validate prepare options, required ffmpeg tools, and locally cached ML models."""
     cfg = config or PrepareConfig()
     cfg.validate()
+    if stop_after is not None and stop_after not in _PREPARE_STAGE_INDEX:
+        raise ValueError(f"unknown prepare stage {stop_after!r}")
+    max_stage_idx = _PREPARE_STAGE_INDEX[stop_after] if stop_after is not None else 4
 
-    _validate_stage_model_id(cfg.vocal_model, "separate")
-    required: list[str] = [cfg.vocal_model]
-    if cfg.lead_only:
-        _validate_stage_model_id(DEFAULT_LEAD_MODEL, "lead")
-        required.append(DEFAULT_LEAD_MODEL)
-    if cfg.dereverb is not None and cfg.dereverb != "auto":
-        _validate_stage_model_id(cfg.dereverb, "dereverb")
-        required.append(cfg.dereverb)
-    elif cfg.dereverb == "auto":
-        _resolve_effective_dereverb("auto", models_dir=cfg.models_dir)
+    required: list[str] = []
+    if max_stage_idx >= 1:
+        _validate_stage_model_id(cfg.vocal_model, "separate")
+        required.append(cfg.vocal_model)
+        if cfg.lead_only:
+            _validate_stage_model_id(DEFAULT_LEAD_MODEL, "lead")
+            required.append(DEFAULT_LEAD_MODEL)
+        if cfg.dereverb is not None and cfg.dereverb != "auto":
+            _validate_stage_model_id(cfg.dereverb, "dereverb")
+            required.append(cfg.dereverb)
+        elif cfg.dereverb == "auto":
+            _resolve_effective_dereverb("auto", models_dir=cfg.models_dir)
 
-    if cfg.lyrics_path is None and cfg.lyrics_text is None:
+    if max_stage_idx >= 3 and cfg.lyrics_path is None and cfg.lyrics_text is None:
         _validate_stage_model_id(cfg.asr_model, "transcribe")
         required.append(cfg.asr_model)
         vad_choice = _resolve_vad_choice(cfg.vad_model)
@@ -372,55 +430,81 @@ def preflight_prepare(config: PrepareConfig | None = None, *, check_tools: bool 
             required.append(vad_choice)
 
     warnings: list[str] = []
-    if cfg.align_model is not None:
-        _validate_stage_model_id(cfg.align_model, "align")
-        required.append(cfg.align_model)
-    elif cfg.language in DEFAULT_ALIGN_MODELS:
-        required.append(DEFAULT_ALIGN_MODELS[cfg.language])
-    else:
-        # --lang auto: require at least one default aligner and warn on partial installs.
-        installed = [aid for aid in DEFAULT_ALIGN_MODELS.values() if model_local_status(aid, models_dir=cfg.models_dir)[0] == "installed"]
-        missing_langs = [lc for lc, aid in DEFAULT_ALIGN_MODELS.items() if aid not in installed]
-        if not installed:
-            required.extend(DEFAULT_ALIGN_MODELS.values())
+    if max_stage_idx >= 4:
+        if cfg.align_model is not None:
+            _validate_stage_model_id(cfg.align_model, "align")
+            required.append(cfg.align_model)
+        elif cfg.language in DEFAULT_ALIGN_MODELS:
+            required.append(DEFAULT_ALIGN_MODELS[cfg.language])
         else:
-            required.extend(installed)
-            if missing_langs:
-                cmds = " && ".join(f"chimera-cover models download {DEFAULT_ALIGN_MODELS[lc]}" for lc in missing_langs)
-                warnings.append(
-                    f"--lang auto: aligner missing for {', '.join(missing_langs)}; "
-                    f"cover will fail if Whisper detects that language ({cmds})"
-                )
+            # --lang auto: require at least one default aligner and warn on partial installs.
+            installed = [
+                aid
+                for aid in DEFAULT_ALIGN_MODELS.values()
+                if model_local_status(aid, models_dir=cfg.models_dir)[0] == "installed"
+            ]
+            missing_langs = [lc for lc, aid in DEFAULT_ALIGN_MODELS.items() if aid not in installed]
+            if not installed:
+                required.extend(DEFAULT_ALIGN_MODELS.values())
+            else:
+                required.extend(installed)
+                if missing_langs:
+                    cmds = " && ".join(
+                        f"chimera-cover models download {DEFAULT_ALIGN_MODELS[lc]}" for lc in missing_langs
+                    )
+                    warnings.append(
+                        f"--lang auto: aligner missing for {', '.join(missing_langs)}; "
+                        f"cover will fail if Whisper detects that language ({cmds})"
+                    )
 
-    checked = _check_required_models(required, models_dir=cfg.models_dir)
+    if raise_on_missing:
+        checked = _check_required_models(required, models_dir=cfg.models_dir)
+        missing_ids: tuple[str, ...] = ()
+    else:
+        checked, missing_ids, _ = _collect_model_statuses(required, models_dir=cfg.models_dir)
     if check_tools:
         for tool in ("ffprobe", "ffmpeg"):
             if not shutil.which(tool):
                 raise IngestError(f"required tool not found on PATH: {tool}")
-    return PreflightReport(required_models=checked, warnings=tuple(warnings))
+    return PreflightReport(required_models=checked, warnings=tuple(warnings), missing_models=missing_ids)
 
 
-def preflight_synthesize(config: SynthesizeConfig | None = None, *, check_tools: bool = True) -> PreflightReport:
+def preflight_synthesize(
+    config: SynthesizeConfig | None = None,
+    *,
+    check_tools: bool = True,
+    stop_after: str | None = None,
+) -> PreflightReport:
     """Validate synthesis options and verify chimera-render and ffmpeg availability."""
     cfg = config or SynthesizeConfig()
     cfg.validate()
     if check_tools:
-        try:
-            find_renderer()
-        except FileNotFoundError as exc:
-            raise RenderError(str(exc)) from exc
-        if cfg.remix.remux_video and not shutil.which("ffmpeg"):
+        if stop_after != "plan":
+            try:
+                find_renderer()
+            except FileNotFoundError as exc:
+                raise RenderError(str(exc)) from exc
+        if stop_after not in ("plan", "render") and cfg.remix.remux_video and not shutil.which("ffmpeg"):
             raise IngestError("required tool not found on PATH: ffmpeg")
     return PreflightReport(required_models=())
 
 
-def preflight_cover(config: CoverConfig | None = None, *, check_tools: bool = True) -> PreflightReport:
+def preflight_cover(
+    config: CoverConfig | None = None,
+    *,
+    check_tools: bool = True,
+    raise_on_missing: bool = True,
+) -> PreflightReport:
     """Fail fast before heavy work by validating all config, models, and external binaries."""
     cfg = config or CoverConfig()
     cfg.validate()
-    prep = preflight_prepare(cfg.prepare, check_tools=check_tools)
+    prep = preflight_prepare(cfg.prepare, check_tools=check_tools, raise_on_missing=raise_on_missing)
     synth = preflight_synthesize(cfg.synthesize, check_tools=check_tools)
-    return PreflightReport(required_models=prep.required_models, warnings=prep.warnings + synth.warnings)
+    return PreflightReport(
+        required_models=prep.required_models,
+        warnings=prep.warnings + synth.warnings,
+        missing_models=prep.missing_models,
+    )
 
 
 def _execute_stage_local(
@@ -601,11 +685,16 @@ def prepare_cover(
     on_event: Callable[[PipelineEvent], None] | None = None,
     should_cancel: Callable[[], bool] | None = None,
     _skip_preflight: bool = False,
+    _stop_after: str | None = None,
 ) -> PrepareResult:
     """Run ingest, stem separation, F0 analysis, optional ASR, and CTC alignment."""
     t_total = time.monotonic()
     cfg = config or PrepareConfig()
-    report = preflight_prepare(cfg) if not _skip_preflight else PreflightReport(required_models=())
+    report = (
+        preflight_prepare(cfg, stop_after=_stop_after)
+        if not _skip_preflight
+        else PreflightReport(required_models=())
+    )
     for warn in report.warnings:
         _emit(on_event, "warning", "preflight", warn)
 
@@ -642,6 +731,8 @@ def prepare_cover(
         info, audio_wav = ingest_res.info, ingest_res.audio_wav_path
         cache.record("ingest", ingest_key, [audio_wav, ingest_res.media_info_path], {"media_info": info.to_dict()})
         _emit(on_event, "stage_done", "ingest", "Audio extraction complete", payload=ingest_res)
+    if _stop_after == "ingest":
+        raise _StageStopReached("ingest", cached_stages, warnings=report.warnings)
 
     # 2. Stem Separation (+ dereverb / lead isolation in isolated workers)
     sep_res = _run_separate_cached(
@@ -650,6 +741,8 @@ def prepare_cover(
         on_event=on_event, should_cancel=should_cancel, cached_stages=cached_stages,
     )
     vocals_wav = sep_res.vocals_path
+    if _stop_after == "separate":
+        raise _StageStopReached("separate", cached_stages, warnings=report.warnings)
 
     # 3. Vocal Analysis
     _check_cancelled(should_cancel)
@@ -666,6 +759,8 @@ def prepare_cover(
         analysis = load_vocal_analysis(analysis_path)
         cache.record("analyze", analyze_key, [analysis_path])
         _emit(on_event, "stage_done", "analyze", "Vocal analysis complete", payload=(analysis, analysis_path))
+    if _stop_after == "analyze":
+        raise _StageStopReached("analyze", cached_stages, warnings=report.warnings)
 
     # 4. Lyrics Transcription (when no external lyrics provided)
     align_lang = cfg.language
@@ -714,6 +809,13 @@ def prepare_cover(
             raise TranscribeError("Whisper returned empty lyrics; provide --lyrics manually")
         if transcript.segments:
             anchor_windows = [AlignmentWindow(s.text, s.start_sec, s.end_sec) for s in transcript.segments]
+    if _stop_after == "transcribe":
+        raise _StageStopReached(
+            "transcribe",
+            cached_stages,
+            resolved_language=align_lang if align_lang != "auto" else None,
+            warnings=report.warnings,
+        )
 
     # 5. Forced CTC Alignment
     _check_cancelled(should_cancel)
@@ -859,12 +961,13 @@ def synthesize_cover(
     should_cancel: Callable[[], bool] | None = None,
     _media_info: MediaInfo | None = None,
     _skip_preflight: bool = False,
+    _stop_after: str | None = None,
 ) -> SynthesizeResult:
     """Run SongIR planning, Chimera synthesis, and post-DSP cover mixing."""
     t_total = time.monotonic()
     cfg = config or SynthesizeConfig()
     if not _skip_preflight:
-        preflight_synthesize(cfg)
+        preflight_synthesize(cfg, stop_after=_stop_after)
     else:
         cfg.validate()
 
@@ -920,6 +1023,8 @@ def synthesize_cover(
         _emit(on_event, "stage_done", "plan", "SongIR complete", payload=plan_res.song_ir)
         del analysis, alignment
         trim_process_memory()
+    if _stop_after == "plan":
+        raise _StageStopReached("plan", cached_stages)
 
     # 2. Physical Vocal-Tract Synthesis
     _check_cancelled(should_cancel)
@@ -947,6 +1052,8 @@ def synthesize_cover(
         render_outs = [dry_wav] + ([tele_path] if tele_path is not None else [])
         cache.record("render", render_key, render_outs)
         _emit(on_event, "stage_done", "render", "Synthesis complete", payload=(dry_wav, tele_path, time.monotonic() - t_render))
+    if _stop_after == "render":
+        raise _StageStopReached("render", cached_stages)
 
     # 3. Mix & Optional Remux
     remix_res = remix_cover(
@@ -1000,4 +1107,60 @@ def run_cover_pipeline(
         work_dir=Path(work_dir), prepare=prep, synthesize=synth,
         cover_wav_path=synth.remix.cover_wav_path, remuxed_mp4_path=synth.remix.remuxed_mp4_path,
         cached_stages=prep.cached_stages + synth.cached_stages, warnings=report.warnings, elapsed_sec=time.monotonic() - t_total,
+    )
+
+
+def run_stage(
+    input_media: str | Path | None,
+    work_dir: str | Path,
+    target_stage: str,
+    config: CoverConfig | None = None,
+    *,
+    isolate_stages: bool = True,
+    use_cache: bool = True,
+    stage_timeout_sec: float = DEFAULT_WORKER_TIMEOUT_SEC,
+    on_event: Callable[[PipelineEvent], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
+) -> StageRunResult:
+    """Execute cached pipeline stages up through a single target stage."""
+    if target_stage not in PIPELINE_STAGES:
+        raise PipelineError(f"unknown target_stage {target_stage!r}; expected one of ({', '.join(PIPELINE_STAGES)})")
+
+    t0 = time.monotonic()
+    cfg = config or CoverConfig()
+    cfg.validate()
+    work_path = Path(work_dir)
+    common = dict(
+        isolate_stages=isolate_stages, use_cache=use_cache, stage_timeout_sec=stage_timeout_sec,
+        on_event=on_event, should_cancel=should_cancel,
+    )
+
+    cached: tuple[str, ...] = ()
+    resolved_lang: str | None = None
+    warnings: tuple[str, ...] = ()
+    try:
+        if target_stage in _PREPARE_STAGE_INDEX:
+            if input_media is None:
+                raise PipelineError(f"stage {target_stage!r} requires input_media")
+            prep = prepare_cover(input_media, work_path, config=cfg.prepare, _stop_after=target_stage, **common)
+            cached, resolved_lang, warnings = prep.cached_stages, prep.resolved_language, prep.warnings
+        elif target_stage in ("plan", "render"):
+            synth_cfg = cfg.synthesize
+            if synth_cfg.models_dir is None and cfg.prepare.models_dir is not None:
+                synth_cfg = replace(synth_cfg, models_dir=cfg.prepare.models_dir)
+            synth = synthesize_cover(work_path, config=synth_cfg, _stop_after=target_stage, **common)
+            cached = synth.cached_stages
+        else:
+            remix_cfg = replace(cfg.synthesize.remix, remux_video=(target_stage == "remux"))
+            cached = remix_cover(work_path, config=remix_cfg, **common).cached_stages
+    except _StageStopReached as stop:
+        cached, resolved_lang, warnings = stop.cached_stages, stop.resolved_language, stop.warnings
+
+    return StageRunResult(
+        work_dir=work_path,
+        target_stage=target_stage,
+        cached_stages=cached,
+        resolved_language=resolved_lang,
+        warnings=warnings,
+        elapsed_sec=time.monotonic() - t0,
     )
