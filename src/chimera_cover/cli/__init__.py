@@ -27,6 +27,7 @@ from chimera_cover.cli.stages import (
     handle_transcribe,
     register_stage_subparsers,
 )
+from chimera_cover.cli.web import handle_web, register_web_subparser
 from chimera_cover.ingest import IngestError
 from chimera_cover.mix import MixError
 from chimera_cover.models import ModelError
@@ -37,6 +38,7 @@ from chimera_cover.render import RenderError, find_renderer
 from chimera_cover.separate import SeparationError
 from chimera_cover.transcribe import TranscribeError
 from chimera_cover.ui import TerminalUI, sanitize_text
+from chimera_cover.web.jobs import JobError
 
 __all__ = ["build_parser", "find_renderer", "main"]
 
@@ -52,6 +54,7 @@ def build_parser() -> argparse.ArgumentParser:
     register_render_subparsers(sub, common)
     register_cover_subparser(sub, common)
     register_diagnose_subparser(sub, common)
+    register_web_subparser(sub, common)
     return parser
 
 
@@ -77,6 +80,7 @@ def main(argv: list[str] | None = None) -> int:
         "mix": handle_mix,
         "cover": handle_cover,
         "diagnose": handle_diagnose,
+        "web": handle_web,
     }
 
     try:
@@ -99,6 +103,7 @@ def main(argv: list[str] | None = None) -> int:
         DiagnoseError,
         RenderError,
         MixError,
+        JobError,
         ValueError,
         OSError,
     ) as exc:
