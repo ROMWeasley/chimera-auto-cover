@@ -2,7 +2,7 @@
 
 Converts an audio or video file into a singing cover synthesized by the [CHIMERA](https://github.com/jamesondh/chimera-vocal-synth) physical vocal-tract model, keeping the original instrumental track.
 
-Work in progress: the full audio/video-to-cover CLI (`cover`) and individual stages—ingest, stem separation, pitch/expression tracking, offline ASR & forced alignment (`EN`/`DE`), EN/DE G2P + `SongIR` planning, Rust `chimera-render` synthesis, and post-DSP mixing/video remux (`mix`)—are implemented; the local Web UI is next.
+Work in progress: the full audio/video-to-cover CLI (`cover`), individual pipeline stages, and the local Web Studio core UI (`web`: streaming upload, 8-stage pipeline inspector, instant Mix Console, model manager, and license notices) are implemented; the synced waveform/pitch-lyrics stage view is next.
 
 ## Pipeline
 
@@ -25,7 +25,8 @@ Work in progress: the full audio/video-to-cover CLI (`cover`) and individual sta
 | Timeline Planner | `src/chimera_cover/plan.py` | Phrase grouping, syllable timing weights, pitch sampling, and `SongIR` v1 builder |
 | SongIR & Renderer | `src/chimera_cover/ir.py`, `render.py`, `crates/chimera-render/` | Versioned `SongIR` v1 schema and deterministic Rust `chimera` synthesis + `.tele` export |
 | Post-DSP & Mix | `src/chimera_cover/mix.py` | Vocal EQ, soft-knee compression, stereo room reverb, `pyloudnorm` LUFS matching, pocket ducking, and peak limiter |
-| CLI | `src/chimera_cover/cli/`, `ui.py`, `_proc.py` | Modular subcommands (`cover`, `mix`, and per-stage tools), progress bars, and terminal cards |
+| Web Studio | `src/chimera_cover/web/`, `src/chimera_cover/web/static/` | Hardened `127.0.0.1`-only FastAPI server, subprocess job runner, and zero-dependency CSP-compliant UI |
+| CLI | `src/chimera_cover/cli/`, `ui.py`, `_proc.py` | Modular subcommands (`cover`, `web`, `mix`, and per-stage tools), progress bars, and terminal cards |
 
 ## Requirements
 
@@ -66,6 +67,16 @@ uv run chimera-cover mix ./work/chimera_dry.wav --instrumental ./work/instrument
 ```
 
 Pass `-q`/`--quiet` or `--no-color` (before or after any subcommand) for minimal output or plain-text logs.
+
+## Web Studio
+
+Launch the local, `127.0.0.1`-only Web Studio and open the printed 1-click launch URL (`/?token=...`):
+
+```bash
+uv run chimera-cover web --port 8765 --work-dir ./web_work --max-upload-mib 4096 --open
+```
+
+The server binds strictly to `127.0.0.1`, uses a per-session `HttpOnly` cookie plus `X-Chimera-Token`, enforces a strict offline CSP, and accepts media exclusively via browser upload/drag-and-drop.
 
 ## Legal & Attribution
 

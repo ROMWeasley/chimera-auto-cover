@@ -134,13 +134,12 @@ class ModelDownloadRequest(_StrictEnvelope):
     force: bool = False
 
 
-def _apply_security_headers(response: Response, *, is_api: bool) -> Response:
+def _apply_security_headers(response: Response) -> Response:
     response.headers["Content-Security-Policy"] = _STRICT_CSP
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["X-Frame-Options"] = "DENY"
-    if is_api:
-        response.headers["Cache-Control"] = "no-store"
+    response.headers["Cache-Control"] = "no-store"
     return response
 
 
@@ -259,26 +258,25 @@ def create_app(
 
     for exc_type in (*_DOMAIN_ERRORS, FileNotFoundError):
         @app.exception_handler(exc_type)
-        async def _handle_exc(request: Request, exc: Exception) -> JSONResponse:
+        async def _handle_exc(_request: Request, exc: Exception) -> JSONResponse:
             resp = JSONResponse({"detail": sanitize_text(exc)}, status_code=_domain_status_code(exc))
-            return _apply_security_headers(resp, is_api=request.url.path.startswith("/api/"))  # type: ignore[return-value]
+            return _apply_security_headers(resp)  # type: ignore[return-value]
 
     @app.middleware("http")
     async def security_middleware(request: Request, call_next: Callable[[Request], Any]) -> Response:
-        is_api = request.url.path.startswith("/api/")
         if request.headers.get("host", "").strip().lower() not in allowed_hosts:
-            return _apply_security_headers(JSONResponse({"detail": "invalid Host header"}, status_code=403), is_api=is_api)
+            return _apply_security_headers(JSONResponse({"detail": "invalid Host header"}, status_code=403))
 
         origin_hdr = request.headers.get("origin", "").strip().lower()
         if origin_hdr and origin_hdr not in allowed_origins:
-            return _apply_security_headers(JSONResponse({"detail": "invalid Origin header"}, status_code=403), is_api=is_api)
+            return _apply_security_headers(JSONResponse({"detail": "invalid Origin header"}, status_code=403))
 
         sfs_hdr = request.headers.get("sec-fetch-site", "").strip().lower()
         if sfs_hdr and sfs_hdr != "same-origin":
             if not (sfs_hdr == "none" and request.method in ("GET", "HEAD") and request.url.path == "/"):
-                return _apply_security_headers(JSONResponse({"detail": "cross-site request blocked"}, status_code=403), is_api=is_api)
+                return _apply_security_headers(JSONResponse({"detail": "cross-site request blocked"}, status_code=403))
 
-        return _apply_security_headers(await call_next(request), is_api=is_api)
+        return _apply_security_headers(await call_next(request))
 
     def _has_valid_cookie(request: Request) -> bool:
         raw = request.cookies.get(SESSION_COOKIE_NAME)
@@ -408,18 +406,19 @@ def create_app(
     async def get_workspace_timeline(_auth: None = Depends(require_session)) -> dict[str, Any]:
         return await run_in_threadpool(state.workspace.build_timeline)
 
-    @app.get("/api/workspace/artifacts/{name}")
-    async def get_workspace_artifact(
-        name: str,
+    def _stream_file_response(
+        resolved: Path,
+        mime_type: str,
+        download_name: str,
         request: Request,
-        download: bool = Query(default=False),
-        _auth: None = Depends(require_session),
+        *,
+        download: bool,
     ) -> Response:
-        resolved, mime_type, _playable = state.workspace.resolve_artifact(name)
         file_size = resolved.stat().st_size
         headers: dict[str, str] = {"Accept-Ranges": "bytes"}
         if download:
-            headers["Content-Disposition"] = f'attachment; filename="{name}"'
+            safe_dl = sanitize_upload_filename(download_name)
+            headers["Content-Disposition"] = f'attachment; filename="{safe_dl}"'
 
         if (range_hdr := request.headers.get("range")) is None:
             headers["Content-Length"] = str(file_size)
@@ -432,6 +431,25 @@ def create_app(
         chunk_len = (end - start) + 1
         headers.update({"Content-Range": f"bytes {start}-{end}/{file_size}", "Content-Length": str(chunk_len)})
         return StreamingResponse(_iter_file_range(resolved, start, chunk_len), status_code=206, media_type=mime_type, headers=headers)
+
+    @app.get("/api/workspace/media")
+    async def get_workspace_media(
+        request: Request,
+        download: bool = Query(default=False),
+        _auth: None = Depends(require_session),
+    ) -> Response:
+        resolved, mime_type, download_name = state.workspace.resolve_uploaded_media()
+        return _stream_file_response(resolved, mime_type, download_name, request, download=download)
+
+    @app.get("/api/workspace/artifacts/{name}")
+    async def get_workspace_artifact(
+        name: str,
+        request: Request,
+        download: bool = Query(default=False),
+        _auth: None = Depends(require_session),
+    ) -> Response:
+        resolved, mime_type, _playable = state.workspace.resolve_artifact(name)
+        return _stream_file_response(resolved, mime_type, name, request, download=download)
 
     @app.post("/api/preflight")
     async def post_preflight(payload: PreflightRequest, _auth: None = Depends(require_api_token)) -> dict[str, Any]:

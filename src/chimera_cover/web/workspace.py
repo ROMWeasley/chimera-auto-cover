@@ -27,10 +27,21 @@ DEFAULT_MAX_UPLOAD_MIB = 4096
 MAX_LYRICS_BYTES = 262_144
 STAGE_ORDER = ("ingest", "separate", "analyze", "transcribe", "align", "plan", "render", "mix")
 
-_ALLOWED_UPLOAD_EXTS = frozenset({
-    ".aac", ".aiff", ".flac", ".m4a", ".mkv", ".mov",
-    ".mp3", ".mp4", ".ogg", ".opus", ".wav", ".webm",
-})
+_UPLOAD_MIME_TYPES: dict[str, str] = {
+    ".aac": "audio/aac",
+    ".aiff": "audio/aiff",
+    ".flac": "audio/flac",
+    ".m4a": "audio/mp4",
+    ".mkv": "video/x-matroska",
+    ".mov": "video/quicktime",
+    ".mp3": "audio/mpeg",
+    ".mp4": "video/mp4",
+    ".ogg": "audio/ogg",
+    ".opus": "audio/opus",
+    ".wav": "audio/wav",
+    ".webm": "video/webm",
+}
+_ALLOWED_UPLOAD_EXTS = frozenset(_UPLOAD_MIME_TYPES)
 _SAFE_STEM_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _WEB_META_FILENAME = ".web_meta.json"
 _ACTIVE_RUN_FILENAME = ".active_run"
@@ -201,6 +212,30 @@ class WorkspaceManager:
             raise IngestError("no media uploaded to workspace")
         return self.active_run_dir
 
+    def _validate_workspace_file(self, candidate: Path, label: str) -> Path:
+        if self.active_run_dir is None:
+            raise FileNotFoundError(f"{label} unavailable without active workspace")
+        run_dir = self.active_run_dir.resolve(strict=True)
+        try:
+            st = candidate.lstat()
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"{label} not found") from exc
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise FileNotFoundError(f"{label} is not a regular file")
+        resolved = candidate.resolve(strict=True)
+        if resolved.parent != run_dir:
+            raise FileNotFoundError(f"{label} escapes workspace boundary")
+        return resolved
+
+    def resolve_uploaded_media(self) -> tuple[Path, str, str]:
+        """Resolve the active uploaded input media file inside the active run directory."""
+        if self.active_run_dir is None or self.active_media_path is None:
+            raise FileNotFoundError("no media uploaded")
+        resolved = self._validate_workspace_file(self.active_media_path, "uploaded media")
+        mime_type = _UPLOAD_MIME_TYPES.get(resolved.suffix.lower(), "application/octet-stream")
+        download_name = self.original_filename or resolved.name
+        return resolved, mime_type, download_name
+
     def resolve_artifact(self, name: str) -> tuple[Path, str, bool]:
         """Resolve an allowlisted artifact inside the active run directory."""
         spec = ARTIFACT_SPECS.get(name)
@@ -210,17 +245,7 @@ class WorkspaceManager:
             raise FileNotFoundError(f"artifact unavailable without active workspace: {name!r}")
 
         run_dir = self.active_run_dir.resolve(strict=True)
-        candidate = run_dir / name
-        try:
-            st = candidate.lstat()
-        except FileNotFoundError as exc:
-            raise FileNotFoundError(f"artifact not generated yet: {name!r}") from exc
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            raise FileNotFoundError(f"artifact is not a regular file: {name!r}")
-
-        resolved = candidate.resolve(strict=True)
-        if resolved.parent != run_dir:
-            raise FileNotFoundError(f"artifact escapes workspace boundary: {name!r}")
+        resolved = self._validate_workspace_file(run_dir / name, f"artifact {name!r}")
         return resolved, spec.mime_type, spec.playable
 
     def infer_resolved_language(self) -> str | None:
@@ -326,9 +351,10 @@ class WorkspaceManager:
                     "download_url": f"/api/workspace/artifacts/{name}?download=1",
                 })
             has_cache = stage in cache_stages or (stage == "mix" and "remux" in cache_stages)
+            stage_ready = any(a["name"] == "audio_48k.wav" for a in artifacts) if stage == "ingest" else bool(artifacts)
             stages_out.append({
                 "id": stage,
-                "status": ("cached" if has_cache else "done") if artifacts else "pending",
+                "status": ("cached" if has_cache else "done") if stage_ready else "pending",
                 "summary": self._stage_summary(run_dir, stage),
                 "artifacts": artifacts,
             })

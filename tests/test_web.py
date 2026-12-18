@@ -5,6 +5,8 @@ from __future__ import annotations
 import io
 import json
 import os
+import posixpath
+import re
 import sys
 import time
 from pathlib import Path
@@ -232,12 +234,31 @@ def test_http_206_range_streaming_and_download(tmp_path: Path) -> None:
     app = create_app(WebConfig(work_dir=tmp_path / "work"))
     with TestClient(app, base_url=_BASE_URL) as client:
         token = _authenticate(client, app)
+        assert client.get("/api/workspace/media").status_code == 404
+
         wav = _make_wav_bytes(0.3)
-        assert client.put(
+        up = client.put(
             "/api/workspace/media",
             content=wav,
             headers={"X-Chimera-Token": token, "X-Filename": "song.wav"},
-        ).status_code == 200
+        )
+        assert up.status_code == 200
+        # Upload only probes media_info.json; ingest remains pending until audio_48k.wav is extracted.
+        ingest_stage = next(s for s in up.json()["workspace"]["stages"] if s["id"] == "ingest")
+        assert ingest_stage["status"] == "pending"
+
+        media_full = client.get("/api/workspace/media")
+        assert media_full.status_code == 200
+        assert media_full.headers["content-type"] == "audio/wav"
+        assert media_full.content == wav
+
+        media_range = client.get("/api/workspace/media", headers={"Range": "bytes=0-15"})
+        assert media_range.status_code == 206
+        assert media_range.content == wav[:16]
+
+        media_dl = client.get("/api/workspace/media?download=1")
+        assert media_dl.status_code == 200
+        assert media_dl.headers["content-disposition"] == 'attachment; filename="song.wav"'
 
         run_dir = app.state.web.workspace.active_run_dir
         assert run_dir is not None
@@ -498,3 +519,78 @@ def test_run_stage_ingest_only_and_cli_web_args(tmp_path: Path) -> None:
     assert cfg.port == 9001
     assert cfg.max_upload_mib == 2048
     assert args.open is True
+
+
+def test_frontend_static_assets_csp_and_dom_safety(tmp_path: Path) -> None:
+    app = create_app(WebConfig(work_dir=tmp_path / "work"))
+    static_dir = Path(app.state.web.config.static_dir or (Path(__file__).resolve().parents[1] / "src/chimera_cover/web/static"))
+    assert static_dir.is_dir()
+
+    with TestClient(app, base_url=_BASE_URL) as client:
+        _authenticate(client, app)
+
+        index_resp = client.get("/")
+        assert index_resp.status_code == 200
+        html = index_resp.text
+        assert "Chimera Studio" in html
+        assert "CHIMERA" in html
+        assert "Jameson Hodge" in html
+        assert "Frontend UI arrives in Step 7b" not in html
+        assert "default-src 'none'" in index_resp.headers["content-security-policy"]
+        assert "script-src 'self'" in index_resp.headers["content-security-policy"]
+        assert "style-src 'self'" in index_resp.headers["content-security-policy"]
+        assert index_resp.headers["cache-control"] == "no-store"
+
+        # Collect static asset URLs from index.html and follow relative ES module imports recursively.
+        pending = set(re.findall(r"""(?:src|href)=["'](/static/[^"']+)["']""", html))
+        assert "/static/app.js" in pending
+        assert "/static/app.css" in pending
+        assert "/static/icon.svg" in pending
+        visited: set[str] = set()
+
+        while pending:
+            url_path = pending.pop()
+            if url_path in visited:
+                continue
+            visited.add(url_path)
+            asset_resp = client.get(url_path)
+            assert asset_resp.status_code == 200, f"failed to fetch {url_path}"
+            assert asset_resp.headers["cache-control"] == "no-store"
+            ctype = asset_resp.headers["content-type"]
+            if url_path.endswith(".js"):
+                assert "javascript" in ctype
+                base_dir = posixpath.dirname(url_path)
+                for rel in re.findall(r"""from\s+["'](\./[^"']+\.js)["']""", asset_resp.text):
+                    pending.add(posixpath.normpath(posixpath.join(base_dir, rel)))
+            elif url_path.endswith(".css"):
+                assert "text/css" in ctype
+            elif url_path.endswith(".svg"):
+                assert "image/svg+xml" in ctype
+
+        assert "/static/js/api.js" in visited
+        assert "/static/js/stage_inspector.js" in visited
+
+    # Verify strict CSP and zero dangerous DOM sinks / external URLs across all static files.
+    forbidden_sinks = (
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "document.write",
+        "eval(",
+        "new Function",
+        'setAttribute("style"',
+        "setAttribute('style'",
+    )
+    for path in sorted(static_dir.rglob("*")):
+        if not path.is_file() or path.suffix not in (".html", ".css", ".js"):
+            continue
+        text = path.read_text(encoding="utf-8")
+        assert "\u2014" not in text and "\u2013" not in text, f"em/en-dash in {path.name}"
+        assert "http://" not in text and "https://" not in text, f"external URL in {path.name}"
+        if path.suffix == ".html":
+            assert not re.search(r"<script(?![^>]*\bsrc=)[^>]*>", text, re.IGNORECASE), f"inline script in {path.name}"
+            assert not re.search(r"<style\b", text, re.IGNORECASE), f"inline style tag in {path.name}"
+            assert not re.search(r"\sstyle\s*=", text, re.IGNORECASE), f"inline style attr in {path.name}"
+            assert not re.search(r"\son[a-z]+\s*=", text, re.IGNORECASE), f"inline event attr in {path.name}"
+        for sink in forbidden_sinks:
+            assert sink not in text, f"forbidden sink {sink!r} in {path.name}"

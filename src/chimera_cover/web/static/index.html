@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Chimera Studio - Local Vocal-Tract Cover Studio</title>
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/app.css">
+  <script type="module" src="/static/app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-workspace">Skip to workspace</a>
+  <div id="sr-status" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+  <input
+    id="file-input"
+    class="sr-only"
+    type="file"
+    aria-label="Choose audio or video file"
+    accept="audio/*,video/*,.mp4,.mkv,.mov,.webm,.wav,.flac,.mp3,.m4a,.ogg,.opus,.aac,.aiff"
+  >
+
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-name">Chimera Studio</span>
+        <span class="brand-tag">Local Vocal-Tract Cover Studio</span>
+      </div>
+
+      <div class="quick-bar" role="group" aria-label="Quick cover controls">
+        <button id="btn-choose-file" class="pill-ctl" type="button">Choose File…</button>
+
+        <label class="sr-only" for="quick-lang">Language</label>
+        <select id="quick-lang" class="pill-ctl" aria-label="Language">
+          <option value="auto">Lang: Auto</option>
+          <option value="en">Lang: EN</option>
+          <option value="de">Lang: DE</option>
+        </select>
+
+        <label class="sr-only" for="quick-voice">Voice preset</label>
+        <select id="quick-voice" class="pill-ctl" aria-label="Voice preset">
+          <option value="auto">Voice: Auto</option>
+          <option value="low">Voice: Low</option>
+          <option value="mid">Voice: Mid</option>
+          <option value="high">Voice: High</option>
+          <option value="treble">Voice: Treble</option>
+        </select>
+
+        <button id="btn-run-full" class="btn-primary" type="button">Run Full Pipeline</button>
+      </div>
+
+      <div class="util-pills" role="group" aria-label="Models, licenses, and theme">
+        <button id="btn-models-modal" class="ghost-pill" data-modal="models" type="button" aria-pressed="false">Models</button>
+        <button id="btn-licenses-modal" class="ghost-pill" data-modal="licenses" type="button" aria-pressed="false">Licenses</button>
+        <button id="btn-theme" class="ghost-pill" type="button" aria-pressed="false" aria-label="Toggle dark theme">Theme: Light</button>
+      </div>
+    </header>
+
+    <section id="status-banner" class="status-banner" aria-label="Job and workspace status" hidden></section>
+
+    <nav id="pipeline-ribbon" class="pipeline-ribbon" aria-label="Pipeline stages"></nav>
+
+    <main id="main-workspace" class="workspace" tabindex="-1">
+      <section class="stage-canvas" aria-label="Output stage">
+        <div id="empty-state" class="empty-state" tabindex="0" role="region" aria-label="Upload audio or video">
+          <h1 class="empty-title">Drop an audio or video file here</h1>
+          <p class="empty-sub">
+            Local processing only inside your browser session workspace. Supports audio and 4K video up to the configured upload limit.
+          </p>
+          <div class="empty-actions">
+            <button id="btn-empty-choose" class="btn-primary" type="button">Choose File</button>
+            <button id="btn-empty-models" class="ghost-pill" type="button">Check Local Models</button>
+          </div>
+          <p id="empty-limit-note" class="hint"></p>
+
+          <div id="upload-progress-box" class="upload-progress-box" hidden>
+            <div class="upload-progress-head">
+              <span id="upload-progress-label">Uploading…</span>
+              <button id="btn-cancel-upload" class="ghost-pill" type="button">Cancel Upload</button>
+            </div>
+            <progress id="upload-progress" max="100" value="0"></progress>
+          </div>
+        </div>
+
+        <div id="active-stage" class="active-stage" hidden>
+          <div class="stage-header">
+            <div class="stage-track-meta">
+              <h1 id="stage-filename" class="stage-filename">Track</h1>
+              <p id="stage-track-meta" class="hint"></p>
+            </div>
+
+            <div class="stage-controls-row">
+              <div id="source-selector" class="segmented" role="group" aria-label="Preview source">
+                <button class="seg-btn" data-source="orig" type="button">Original</button>
+                <button class="seg-btn" data-source="dry" type="button">Dry Chimera</button>
+                <button class="seg-btn" data-source="cover" type="button">Final Cover</button>
+              </div>
+              <button id="btn-show-drawer" class="ghost-pill" type="button" hidden>Show Inspector</button>
+              <button id="btn-clear-workspace" class="ghost-pill" type="button">Clear Workspace</button>
+            </div>
+          </div>
+
+          <div id="mp4-stale-bar" class="stale-bar" hidden>
+            <span><code>cover.wav</code> is newer than <code>cover.mp4</code>. Audio preview is up to date; remux to update video.</span>
+            <button id="btn-stale-remux" class="btn-primary" type="button">Update Video / Export MP4</button>
+          </div>
+
+          <div id="media-viewport" class="media-viewport">
+            <div class="media-top">
+              <span id="viewport-label">Original input</span>
+              <a id="stage-download" class="media-dl-link" href="#" download hidden>Download</a>
+            </div>
+
+            <video id="stage-video" class="media-el" controls preload="metadata" hidden></video>
+            <audio id="stage-audio" class="media-el audio-el" controls preload="metadata" hidden></audio>
+            <p id="media-empty-note" class="media-empty-note" hidden></p>
+          </div>
+
+          <div id="stage-sync-slot" class="stage-sync-slot" data-slot="7b-2"></div>
+        </div>
+      </section>
+
+      <aside id="drawer" class="drawer" aria-label="Context drawer" hidden>
+        <div class="drawer-title">
+          <div class="segmented" role="tablist" aria-label="Inspector mode">
+            <button id="tab-stage" class="seg-btn" data-drawer="stage" type="button" role="tab" aria-selected="false">Stage Inspector</button>
+            <button id="tab-mix" class="seg-btn" data-drawer="mix" type="button" role="tab" aria-selected="false">Mix Console</button>
+          </div>
+          <button id="btn-close-drawer" class="ghost-pill" type="button">Hide</button>
+        </div>
+        <h2 id="drawer-heading" class="drawer-heading">Stage Inspector</h2>
+        <div id="drawer-body" class="drawer-body"></div>
+      </aside>
+    </main>
+
+    <dialog id="utility-modal" class="utility-modal" aria-labelledby="modal-heading">
+      <div class="modal-shell">
+        <div class="drawer-title">
+          <h2 id="modal-heading" class="drawer-heading">Local Models</h2>
+          <button id="btn-close-modal" class="ghost-pill" type="button">Close</button>
+        </div>
+        <div id="modal-body" class="drawer-body"></div>
+      </div>
+    </dialog>
+
+    <footer class="app-footer">
+      <span>
+        Synthesized with <strong>CHIMERA</strong> deterministic vocal-tract engine by Jameson Hodge (MIT License, Copyright (c) 2026 Jameson Hodge) ·
+        <strong>chimera-auto-cover</strong> (MIT)
+      </span>
+      <span class="footer-right">
+        <span>127.0.0.1 local-only</span>
+        <button id="btn-footer-licenses" class="footer-link-btn" type="button">Licenses &amp; Model Notices</button>
+      </span>
+    </footer>
+  </div>
+</body>
+</html>
