@@ -241,11 +241,21 @@ models/
 *.flac
 *.m4a
 *.ogg
+*.opus
+*.aac
+*.aiff
 *.mp4
+*.mov
 *.mkv
 *.webm
 *.tele
 !tests/fixtures/public_domain/*.wav
+
+# Local Web Studio and pipeline runtime workspaces
+web_work/
+.active_run
+.web_meta.json
+.pipeline_cache.json
 
 # Environment files
 .env*
