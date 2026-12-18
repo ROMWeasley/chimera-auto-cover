@@ -89,6 +89,10 @@
             </div>
 
             <div class="stage-controls-row">
+              <div id="view-selector" class="segmented" role="tablist" aria-label="Stage view">
+                <button class="seg-btn active" data-view="stage" type="button" role="tab" aria-selected="true">Video Focus</button>
+                <button class="seg-btn" data-view="lyrics" type="button" role="tab" aria-selected="false">Lyrics Focus</button>
+              </div>
               <div id="source-selector" class="segmented" role="group" aria-label="Preview source">
                 <button class="seg-btn" data-source="orig" type="button">Original</button>
                 <button class="seg-btn" data-source="dry" type="button">Dry Chimera</button>
@@ -110,12 +114,15 @@
               <a id="stage-download" class="media-dl-link" href="#" download hidden>Download</a>
             </div>
 
-            <video id="stage-video" class="media-el" controls preload="metadata" hidden></video>
-            <audio id="stage-audio" class="media-el audio-el" controls preload="metadata" hidden></audio>
+            <video id="stage-video" class="media-el" preload="metadata" hidden></video>
+            <audio id="stage-audio" class="media-el audio-el" preload="metadata" hidden></audio>
+            <div id="stage-wave-wrap" class="stage-wave-wrap" hidden>
+              <canvas id="stage-wave-canvas" class="stage-wave-canvas" aria-label="Audio waveform. Click or drag to seek."></canvas>
+            </div>
             <p id="media-empty-note" class="media-empty-note" hidden></p>
           </div>
 
-          <div id="stage-sync-slot" class="stage-sync-slot" data-slot="7b-2"></div>
+          <div id="stage-sync-slot" class="stage-sync-slot"></div>
         </div>
       </section>
 

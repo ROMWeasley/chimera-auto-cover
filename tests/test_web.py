@@ -569,6 +569,17 @@ def test_frontend_static_assets_csp_and_dom_safety(tmp_path: Path) -> None:
 
         assert "/static/js/api.js" in visited
         assert "/static/js/stage_inspector.js" in visited
+        assert "/static/js/ab_player.js" in visited
+        assert "/static/js/waveform.js" in visited
+        assert "/static/js/pitch_lyrics.js" in visited
+
+        # Synced playback stage hooks replace duplicate native media controls.
+        assert 'id="view-selector"' in html
+        assert 'id="stage-wave-canvas"' in html
+        assert 'id="stage-sync-slot"' in html
+        assert not re.search(r'<video\b[^>]*\bcontrols\b', html, re.IGNORECASE)
+        assert not re.search(r'<audio\b[^>]*\bcontrols\b', html, re.IGNORECASE)
+        assert "prefers-reduced-motion" in (static_dir / "app.css").read_text(encoding="utf-8")
 
     # Verify strict CSP and zero dangerous DOM sinks / external URLs across all static files.
     forbidden_sinks = (

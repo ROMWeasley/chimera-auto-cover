@@ -1,4 +1,4 @@
-/* Basic native Stage Viewport & streaming Drag & Drop upload (Step 7b-1). */
+/* Stage viewport metadata, source resolution, and streaming Drag & Drop upload. */
 
 import { formatBytes, formatDuration } from "./dom.js";
 
@@ -13,7 +13,7 @@ function findArtifact(workspace, name) {
   return null;
 }
 
-function resolveAvailableSources(workspace, rev) {
+export function resolveAvailableSources(workspace, rev) {
   const origAudio = findArtifact(workspace, "audio_48k.wav");
   const dry = findArtifact(workspace, "chimera_dry.wav");
   const coverMp4 = findArtifact(workspace, "cover.mp4");
@@ -96,7 +96,7 @@ export function initDropzone(elements, onFileSelected, isBusy) {
   });
 }
 
-export function renderStage(elements, state) {
+export function renderStage(elements, state, { manageMedia = true } = {}) {
   const ws = state.workspace;
   const maxBytes = state.session.max_upload_bytes;
   elements.emptyLimitNote.textContent = `Max streaming upload size: ${formatBytes(maxBytes)} · Local 127.0.0.1 session`;
@@ -117,8 +117,10 @@ export function renderStage(elements, state) {
   if (!ws.has_media) {
     elements.emptyState.hidden = false;
     elements.activeStage.hidden = true;
-    clearMediaElement(elements.stageVideo);
-    clearMediaElement(elements.stageAudio);
+    if (manageMedia) {
+      clearMediaElement(elements.stageVideo);
+      clearMediaElement(elements.stageAudio);
+    }
     return;
   }
 
@@ -155,8 +157,10 @@ export function renderStage(elements, state) {
   if (!chosen || !chosen.available) {
     elements.viewportLabel.textContent = "Media loaded. Run Ingest or Full Pipeline to preview audio.";
     elements.stageDownload.hidden = true;
-    clearMediaElement(elements.stageVideo);
-    clearMediaElement(elements.stageAudio);
+    if (manageMedia) {
+      clearMediaElement(elements.stageVideo);
+      clearMediaElement(elements.stageAudio);
+    }
     elements.mediaEmptyNote.hidden = false;
     elements.mediaEmptyNote.textContent = "Click Run Full Pipeline above or open Stage Inspector to run individual stages.";
     return;
@@ -168,12 +172,14 @@ export function renderStage(elements, state) {
   elements.stageDownload.setAttribute("download", chosen.name);
   elements.mediaEmptyNote.hidden = true;
 
-  if (chosen.isVideo) {
-    clearMediaElement(elements.stageAudio);
-    assignMediaSource(elements.stageVideo, chosen.url);
-  } else {
-    clearMediaElement(elements.stageVideo);
-    assignMediaSource(elements.stageAudio, chosen.url);
+  if (manageMedia) {
+    if (chosen.isVideo) {
+      clearMediaElement(elements.stageAudio);
+      assignMediaSource(elements.stageVideo, chosen.url);
+    } else {
+      clearMediaElement(elements.stageVideo);
+      assignMediaSource(elements.stageAudio, chosen.url);
+    }
   }
 }
 

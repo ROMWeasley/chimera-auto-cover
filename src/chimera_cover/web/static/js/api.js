@@ -83,6 +83,10 @@ export function putLyrics(text) {
   return requestJson("/api/workspace/lyrics", { method: "PUT", json: { text } });
 }
 
+export function getTimeline() {
+  return requestJson("/api/workspace/timeline");
+}
+
 export function getModels() {
   return requestJson("/api/models");
 }

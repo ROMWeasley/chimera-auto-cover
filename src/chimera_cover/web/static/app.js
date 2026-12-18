@@ -1,5 +1,6 @@
-/* Main entry point for Chimera Auto-Cover Web Studio (Step 7b-1). */
+/* Main entry point for Chimera Auto-Cover Web Studio. */
 
+import { createAbPlayer } from "./js/ab_player.js";
 import * as api from "./js/api.js";
 import { el, formatDuration, setChildren } from "./js/dom.js";
 import { renderLicensesDrawer, renderMixConsole, renderModelManager } from "./js/drawers.js";
@@ -24,6 +25,7 @@ let modelStreamUnsub = null;
 let lastAnnouncedKey = "";
 let refreshPromise = null;
 let pendingRefreshSyncLyrics = false;
+let pendingRefreshTimeline = false;
 
 const els = {
   srStatus: document.getElementById("sr-status"),
@@ -50,15 +52,20 @@ const els = {
   activeStage: document.getElementById("active-stage"),
   stageFilename: document.getElementById("stage-filename"),
   stageTrackMeta: document.getElementById("stage-track-meta"),
+  viewButtons: Array.from(document.querySelectorAll("[data-view]")),
   sourceButtons: Array.from(document.querySelectorAll("[data-source]")),
   btnShowDrawer: document.getElementById("btn-show-drawer"),
   btnClearWorkspace: document.getElementById("btn-clear-workspace"),
   mp4StaleBar: document.getElementById("mp4-stale-bar"),
   btnStaleRemux: document.getElementById("btn-stale-remux"),
+  mediaViewport: document.getElementById("media-viewport"),
   viewportLabel: document.getElementById("viewport-label"),
   stageDownload: document.getElementById("stage-download"),
   stageVideo: document.getElementById("stage-video"),
   stageAudio: document.getElementById("stage-audio"),
+  stageWaveWrap: document.getElementById("stage-wave-wrap"),
+  stageWaveCanvas: document.getElementById("stage-wave-canvas"),
+  syncSlot: document.getElementById("stage-sync-slot"),
   mediaEmptyNote: document.getElementById("media-empty-note"),
   drawer: document.getElementById("drawer"),
   drawerHeading: document.getElementById("drawer-heading"),
@@ -237,6 +244,10 @@ function renderModal() {
   }
 }
 
+const abPlayer = createAbPlayer(els, {
+  onStatusError: (msg) => setBanner("error", msg),
+});
+
 function renderAll() {
   renderTopBar();
   renderBanner();
@@ -245,13 +256,28 @@ function renderAll() {
     state.activeDrawer = "stage";
     renderAll();
   });
-  renderStage(els, state);
+  renderStage(els, state, { manageMedia: false });
+  abPlayer.sync(state);
   renderDrawer();
   renderModal();
 }
 
-function scheduleWorkspaceRefresh({ syncLyrics = false } = {}) {
+async function refreshTimeline() {
+  if (!state.workspace.has_media) {
+    abPlayer.reset();
+    return;
+  }
+  try {
+    const tl = await api.getTimeline();
+    abPlayer.setTimeline(tl);
+  } catch {
+    // Keep existing timeline view on transient refresh errors.
+  }
+}
+
+function scheduleWorkspaceRefresh({ syncLyrics = false, syncTimeline = false } = {}) {
   pendingRefreshSyncLyrics = pendingRefreshSyncLyrics || syncLyrics;
+  pendingRefreshTimeline = pendingRefreshTimeline || syncTimeline;
   if (refreshPromise) {
     return refreshPromise;
   }
@@ -259,9 +285,11 @@ function scheduleWorkspaceRefresh({ syncLyrics = false } = {}) {
     try {
       while (true) {
         const useLyrics = pendingRefreshSyncLyrics;
+        const useTimeline = pendingRefreshTimeline;
         pendingRefreshSyncLyrics = false;
-        await refreshWorkspace({ syncLyrics: useLyrics });
-        if (!pendingRefreshSyncLyrics) {
+        pendingRefreshTimeline = false;
+        await refreshWorkspace({ syncLyrics: useLyrics, syncTimeline: useTimeline });
+        if (!pendingRefreshSyncLyrics && !pendingRefreshTimeline) {
           break;
         }
       }
@@ -272,14 +300,18 @@ function scheduleWorkspaceRefresh({ syncLyrics = false } = {}) {
   return refreshPromise;
 }
 
-async function refreshWorkspace({ syncLyrics = false } = {}) {
+async function refreshWorkspace({ syncLyrics = false, syncTimeline = false } = {}) {
   const ws = await api.getWorkspace();
   const prevRun = state.workspace.run_id;
   state.workspace = ws;
-  if (ws.run_id !== prevRun) {
+  const runChanged = ws.run_id !== prevRun;
+  if (runChanged) {
     state.artifactPreviewCache = {};
     state.selectedSource = "auto";
     state.lyrics = { text: "", savedText: "", customActive: false, loadedForRunId: null };
+    if (!ws.has_media) {
+      abPlayer.reset();
+    }
   }
   if (ws.has_media && ws.has_lyrics && (syncLyrics || state.lyrics.loadedForRunId !== ws.run_id)) {
     const lyr = await api.getLyrics();
@@ -290,6 +322,9 @@ async function refreshWorkspace({ syncLyrics = false } = {}) {
     }
   }
   renderAll();
+  if (ws.has_media && (syncTimeline || runChanged)) {
+    await refreshTimeline();
+  }
 }
 
 async function refreshModels() {
@@ -327,7 +362,10 @@ function attachJobStream(job, { isModel = false } = {}) {
           eventName === "stage_cached" ||
           (mappedStage && prevRunning && mappedStage !== prevRunning)
         ) {
-          scheduleWorkspaceRefresh({ syncLyrics: mappedStage === "transcribe" || mappedStage === "align" });
+          scheduleWorkspaceRefresh({
+            syncLyrics: mappedStage === "transcribe" || mappedStage === "align",
+            syncTimeline: ["ingest", "analyze", "plan", "render", "mix"].includes(mappedStage || prevRunning || ""),
+          });
         }
       }
 
@@ -343,7 +381,7 @@ function attachJobStream(job, { isModel = false } = {}) {
           state.activeJob = null;
           state.runningStage = null;
           state.mediaRevision += 1;
-          await scheduleWorkspaceRefresh({ syncLyrics: true });
+          await scheduleWorkspaceRefresh({ syncLyrics: true, syncTimeline: true });
         }
 
         if (snap.status === "done") {
@@ -564,6 +602,7 @@ function applyTheme(theme) {
   document.documentElement.dataset.theme = effective;
   els.btnTheme.textContent = effective === "dark" ? "Theme: Dark" : "Theme: Light";
   els.btnTheme.setAttribute("aria-pressed", effective === "dark" ? "true" : "false");
+  abPlayer.refreshTheme();
 }
 
 function initTheme() {
@@ -593,7 +632,7 @@ async function handleFileUpload(file) {
   uploadHandle = api.uploadMedia(file, (loaded, total) => {
     state.upload.loaded = loaded;
     state.upload.total = total;
-    renderStage(els, state);
+    renderStage(els, state, { manageMedia: false });
   });
 
   try {
@@ -602,7 +641,7 @@ async function handleFileUpload(file) {
     state.mediaRevision += 1;
     state.selectedStage = "ingest";
     state.activeDrawer = state.activeDrawer || "stage";
-    await refreshWorkspace();
+    await refreshWorkspace({ syncTimeline: true });
     announce(`Uploaded ${file.name}`);
   } catch (err) {
     state.upload.active = false;
@@ -678,7 +717,8 @@ function bindEvents() {
   for (const btn of els.sourceButtons) {
     btn.addEventListener("click", () => {
       state.selectedSource = btn.dataset.source;
-      renderStage(els, state);
+      renderStage(els, state, { manageMedia: false });
+      abPlayer.sync(state);
     });
   }
 
@@ -723,6 +763,9 @@ async function bootstrap() {
       }
     }
     renderAll();
+    if (ws.has_media) {
+      await refreshTimeline();
+    }
   } catch (err) {
     setBanner("error", `Failed to initialize Web Studio session: ${err.message}`);
   }
