@@ -1,5 +1,6 @@
 //! Renderer bridging `RenderRequest` JSON to the `chimera` voice engine.
 
+pub mod anatomy;
 mod schedule;
 mod telemetry;
 mod wav;
@@ -11,6 +12,11 @@ use schedule::{PhraseScheduler, body_default_f0, midi_to_hz, resolve_continuous_
 use serde::{Deserialize, Serialize};
 use telemetry::TelemetryWriter;
 
+pub use anatomy::{
+    AnatomyExport, AnatomyExportOptions, MAX_EXPORT_FRAMES, export_anatomy, export_anatomy_file,
+    write_anatomy_json,
+};
+pub use telemetry::{MAX_TELE_BYTES, TeleHeader, parse_tele_header};
 pub use wav::{encode_wav, write_wav};
 
 pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;
