@@ -66,6 +66,7 @@ const els = {
   stageWaveWrap: document.getElementById("stage-wave-wrap"),
   stageWaveCanvas: document.getElementById("stage-wave-canvas"),
   stageHead2dWrap: document.getElementById("stage-head2d-wrap"),
+  stageHead3dWrap: document.getElementById("stage-head3d-wrap"),
   syncSlot: document.getElementById("stage-sync-slot"),
   mediaEmptyNote: document.getElementById("media-empty-note"),
   drawer: document.getElementById("drawer"),
