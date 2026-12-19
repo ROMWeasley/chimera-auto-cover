@@ -157,7 +157,11 @@ const COZY_CHRISTMAS_SKIN = {
     };
   },
 
-  drawBack(ctx, env) {
+  drawBack() {
+    // Hair renders in drawHairOver so it naturally overlaps the back skull behind the ear.
+  },
+
+  drawHairOver(ctx, env) {
     const { k, morph, palette, anim } = env;
     if (morph.longHairStyle <= 0.05) {
       return;
@@ -175,22 +179,37 @@ const COZY_CHRISTMAS_SKIN = {
     ctx.lineJoin = "round";
     ctx.lineCap = "round";
 
-    // Single C1-smooth flowing hair contour tucked seamlessly behind the scarf collar.
+    // Flowing hair mass overlapping the back skull behind the ear, tucked under cuff and scarf.
     ctx.beginPath();
-    ctx.moveTo(-6.85 * k, 12.6 * k);
-    ctx.bezierCurveTo(-7.45 * k - outX * 0.85, 8.2 * k, -6.5 * k - outX * 0.75 + sway * 0.35, 2.8 * k, -5.3 * k - outX * 0.35 + sway * 0.5, -0.6 * k);
-    ctx.quadraticCurveTo(-4.85 * k + sway * 0.25, -1.2 * k, -3.8 * k, -1.35 * k);
-    ctx.lineTo(-3.8 * k, 12.2 * k);
+    ctx.moveTo(-6.95 * k, 13.05 * k);
+    ctx.bezierCurveTo(
+      -7.55 * k - outX * 0.85,
+      8.4 * k,
+      -6.6 * k - outX * 0.72 + sway * 0.35,
+      2.9 * k,
+      -5.25 * k - outX * 0.35 + sway * 0.5,
+      -1.2 * k
+    );
+    ctx.quadraticCurveTo(-4.75 * k + sway * 0.25, -1.55 * k, -4.05 * k, -1.5 * k);
+    ctx.bezierCurveTo(-4.3 * k, 1.4 * k, -4.9 * k, 5.2 * k, -5.12 * k, 8.6 * k);
+    ctx.bezierCurveTo(-5.28 * k, 10.6 * k, -5.45 * k, 12.1 * k, -5.58 * k, 13.45 * k);
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
 
-    // Subtle matching inner strand line following the same smooth sweep.
+    // Subtle inner strand line matching the overlapping back-hair sweep.
     ctx.globalAlpha *= 0.4;
     ctx.lineWidth = 0.16 * k;
     ctx.beginPath();
-    ctx.moveTo(-6.45 * k, 11.4 * k);
-    ctx.bezierCurveTo(-6.9 * k - outX * 0.55, 7.6 * k, -6.1 * k - outX * 0.45 + sway * 0.25, 2.9 * k, -4.95 * k - outX * 0.15 + sway * 0.35, -0.35 * k);
+    ctx.moveTo(-6.25 * k, 12.3 * k);
+    ctx.bezierCurveTo(
+      -6.65 * k - outX * 0.45,
+      8.0 * k,
+      -5.95 * k - outX * 0.38 + sway * 0.25,
+      3.0 * k,
+      -4.75 * k - outX * 0.12 + sway * 0.35,
+      -0.85 * k
+    );
     ctx.stroke();
     ctx.restore();
   },

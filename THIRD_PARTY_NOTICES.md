@@ -9,7 +9,8 @@ For a complete list of transitive Rust crate licenses in `Cargo.lock`, run `carg
 ## CHIMERA (`chimera` crate)
 
 Repository: https://github.com/jamesondh/chimera-vocal-synth  
-Pinned commit: `bd269c5d13e9dd04c099eec5fff769ccc5f52c43`
+Pinned commit: `bd269c5d13e9dd04c099eec5fff769ccc5f52c43`  
+The Web Studio 2D and 3D singing-head viewers are independent clean-room procedural visualizations driven at runtime by `chimera::anatomy::human::HumanVocalTract` (MIT); no upstream UI code or visual assets are copied.
 
 ```text
 MIT License

@@ -89,6 +89,7 @@ The server binds strictly to `127.0.0.1`, uses a per-session `HttpOnly` cookie p
 ## Legal & Attribution
 
 - This is an independent, unofficial project built on top of `chimera` and is not affiliated with or endorsed by Jameson Hodge.
+- The 2D and 3D singing-head viewers are clean-room procedural visualizations inspired by vocal-tract viewers and driven at runtime by `chimera::anatomy::human::HumanVocalTract` (MIT), with zero copied upstream UI code or visual assets.
 - Code in this repository is licensed under the [MIT License](LICENSE).
 - See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for upstream `chimera` license notices and [MODELS_AND_LICENSES.md](MODELS_AND_LICENSES.md) for locally downloaded ML model terms.
 - You are responsible for ensuring you have the necessary rights to any audio, video, or lyrics you process or publish.
