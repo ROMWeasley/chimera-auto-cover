@@ -292,9 +292,13 @@ export function createGlRenderer(canvas) {
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, h.i); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, data.indices, gl.DYNAMIC_DRAW);
       h.count = data.indices.length;
     },
-    drawMesh(h, model, vp, camPos, { alpha = 1.0, roughness = 0.86, depthWrite = true } = {}) {
+    drawMesh(h, model, vp, camPos, { alpha = 1.0, roughness = 0.86, depthWrite = true, cullFace = null } = {}) {
       if (!h || h.count <= 0) return;
       gl.depthMask(depthWrite);
+      if (cullFace === "back" || cullFace === "front") {
+        gl.enable(gl.CULL_FACE);
+        gl.cullFace(cullFace === "back" ? gl.BACK : gl.FRONT);
+      }
       gl.uniformMatrix4fv(loc.uMvp, false, mat4Mul(vp, model));
       gl.uniformMatrix4fv(loc.uModel, false, model);
       gl.uniformMatrix3fv(loc.uNormalMat, false, mat3NormalFromMat4(model));
@@ -308,6 +312,9 @@ export function createGlRenderer(canvas) {
       }
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, h.i);
       gl.drawElements(gl.TRIANGLES, h.count, gl.UNSIGNED_SHORT, 0);
+      if (cullFace === "back" || cullFace === "front") {
+        gl.disable(gl.CULL_FACE);
+      }
       gl.depthMask(true);
     },
     disposeMesh(h) {

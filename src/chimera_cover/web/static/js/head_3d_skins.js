@@ -43,6 +43,12 @@ export function resolveHead3dPalette() {
     lipLine: isDark ? [0.58, 0.49, 0.44] : [0.68, 0.58, 0.52],
     tongue: read("--head-tongue", "#d98d73"),
     tooth: read("--head-tooth", "#f8f5ef"),
+    airway: read("--head-airway", isDark ? "#82bfa9" : "#2f5d50"),
+    velum: read("--head-velum", isDark ? "#a56e5c" : "#cfa193"),
+    glottis: read("--head-glottis", isDark ? "#e29b75" : "#b55433"),
+    warm: read("--head-glottis", isDark ? "#e29b75" : "#b55433"),
+    cavityTint: read("--head-cavity-tint", isDark ? "#1d2724" : "#e8efec"),
+    bone: isDark ? parseCssColorToRgb("#cfc8ba") : parseCssColorToRgb("#ebe4d6"),
   };
 }
 
@@ -349,7 +355,8 @@ function buildMouthOverlay(k, morph, expr, palette) {
       pts.push(sampleFacePoint(u, mV + smile, k, morph, expr.jawDrop, palette, 0.03 * k));
     }
     b.addTube(pts, pts.map((_, i) => lerp(0.032, 0.072, Math.sin((i / 10) * Math.PI)) * k), 8, palette.lipLine);
-    return { lipMesh: b.build(), innerMesh: createMeshBuilder().build() };
+    const closed = b.build();
+    return { lipMesh: closed, innerMesh: createMeshBuilder().build(), lipOutlineMesh: closed };
   }
 
   // Simple, smooth flat surface-conforming oval aperture with soft lip-tone edge ring.
@@ -366,21 +373,36 @@ function buildMouthOverlay(k, morph, expr, palette) {
     { closedU: true, invert: false }
   );
 
-  // Connected upper-teeth crescent & subtler lower-tongue crescent flush against the inner rim.
+  // Delicate open lip-rim outline used when skin is translucent so real 3D teeth/tongue show through.
+  const ob = createMeshBuilder();
+  const rimPts = Array.from({ length: segU + 1 }, (_, i) => {
+    const u = (i / segU) * Math.PI * 2;
+    return sampleFacePoint(Math.cos(u) * halfU, mV + Math.sin(u) * openV, k, morph, expr.jawDrop, palette, 0.038 * k);
+  });
+  ob.addTube(rimPts, rimPts.map(() => 0.052 * k), 7, palette.lipRim);
+
+  // Connected upper-teeth crescent with soft scalloped biting edge & subtle interdental shading.
   const ib = createMeshBuilder();
   if (expr.open > 0.28 * k) {
-    const tAngs = Array.from({ length: 14 }, (_, i) => lerp(0.2 * Math.PI, 0.8 * Math.PI, i / 13));
+    const tAngs = Array.from({ length: 25 }, (_, i) => lerp(0.18 * Math.PI, 0.82 * Math.PI, i / 24));
     const teethCol = mixRgb(palette.tooth, palette.skin, 0.12);
     ib.addGrid(
       tAngs,
       [0, 0.33, 0.67, 1],
       (ang, f) => {
+        const uFrac = (ang - 0.18 * Math.PI) / (0.64 * Math.PI);
+        const cornerFade = Math.sin(uFrac * Math.PI);
+        const scallop = 0.08 * Math.abs(Math.sin(uFrac * 6 * Math.PI)) * cornerFade;
         const edgeU = Math.cos(ang) * halfU * 0.84;
         const edgeV = mV + Math.sin(ang) * openV * 0.84;
-        const innerV = mV + openV * 0.44;
+        const innerV = mV + openV * (0.44 - scallop);
         return sampleFacePoint(edgeU, lerp(edgeV, innerV, f), k, morph, expr.jawDrop, palette, 0.064 * k);
       },
-      () => teethCol,
+      (ang, f) => {
+        const uFrac = (ang - 0.18 * Math.PI) / (0.64 * Math.PI);
+        const groove = Math.pow(1 - Math.abs(Math.sin(uFrac * 6 * Math.PI)), 6) * (0.35 + 0.65 * f);
+        return mixRgb(teethCol, palette.skinAlt, groove * 0.14);
+      },
       { closedU: false, invert: false }
     );
   }
@@ -400,13 +422,16 @@ function buildMouthOverlay(k, morph, expr, palette) {
       { closedU: false, invert: false }
     );
   }
-  return { lipMesh: b.build(), innerMesh: ib.build() };
+  return { lipMesh: b.build(), innerMesh: ib.build(), lipOutlineMesh: ob.build() };
 }
 
 const COZY_3D_SKIN = {
   id: "cozy_christmas",
   name: "Cozy Christmas Knit",
   targetY: 9.0,
+  getTractTransform(k) {
+    return { ox: -0.1 * k, sx: 0.74, oy: 3.85 * k, sy: 0.56 };
+  },
   createInstance(gl) {
     let staticKey = "";
     let lastHeadKey = "";
@@ -414,7 +439,9 @@ const COZY_3D_SKIN = {
     const defPal = resolveHead3dPalette();
     const defMorph = { cheek: 1, noseScale: 1, compact: 0, craniumLift: 0, longHair: true };
     const headMesh = gl.uploadMesh(buildHeadDynamic(1, defMorph, 0, defPal), true);
-    const lipMesh = gl.uploadMesh(buildMouthOverlay(1, defMorph, { open: 0, jawDrop: 0, roundness: 0 }, defPal).lipMesh, true);
+    const defMouth = buildMouthOverlay(1, defMorph, { open: 0, jawDrop: 0, roundness: 0 }, defPal);
+    const lipMesh = gl.uploadMesh(defMouth.lipMesh, true);
+    const lipOutlineMesh = gl.uploadMesh(defMouth.lipOutlineMesh, true);
     const innerMesh = gl.uploadMesh(createMeshBuilder().build(), true);
     let scaleK = 1;
     let eyeY = 11.4;
@@ -454,30 +481,40 @@ const COZY_3D_SKIN = {
           gl.updateMesh(headMesh, buildHeadDynamic(k, morph, jawDrop, palette));
           const m = buildMouthOverlay(k, morph, { open, roundness, jawDrop }, palette);
           gl.updateMesh(lipMesh, m.lipMesh);
+          gl.updateMesh(lipOutlineMesh, m.lipOutlineMesh);
           gl.updateMesh(innerMesh, m.innerMesh);
         }
         blinkScale = Math.max(0.14, 1 - (anim.blink || 0) * 0.9);
         browLift = (anim.browLift || 0) * k * 0.55;
         swayX = (anim.swayX || 0) * k;
       },
-      renderOpaque(vp, camPos) {
+      renderOpaque(vp, camPos, { transparent = false } = {}) {
         const id = mat4Identity();
         gl.drawMesh(handles.features, id, vp, camPos, { roughness: 0.88 });
         gl.drawMesh(handles.eyes, mat4TranslateScale(0, eyeY, 0, 1, blinkScale, 1), vp, camPos, { roughness: 0.18 });
         gl.drawMesh(handles.brows, mat4TranslateScale(0, eyeY + 1.1 * scaleK + browLift, 0), vp, camPos, { roughness: 0.86 });
-        gl.drawMesh(lipMesh, id, vp, camPos, { roughness: 0.94 });
-        gl.drawMesh(innerMesh, id, vp, camPos, { roughness: 0.65 });
+        if (transparent) {
+          gl.drawMesh(lipOutlineMesh, id, vp, camPos, { roughness: 0.9 });
+        } else {
+          gl.drawMesh(lipMesh, id, vp, camPos, { roughness: 0.94 });
+          gl.drawMesh(innerMesh, id, vp, camPos, { roughness: 0.65 });
+        }
         gl.drawMesh(handles.beanie, id, vp, camPos, { roughness: 0.92 });
         gl.drawMesh(handles.pom, mat4TranslateScale(swayX * 0.45, 0, 0), vp, camPos, { roughness: 0.95 });
         gl.drawMesh(handles.scarf, id, vp, camPos, { roughness: 0.92 });
         gl.drawMesh(handles.tail, mat4TranslateScale(swayX * 0.35, 0, 0), vp, camPos, { roughness: 0.92 });
         if (handles.hair) gl.drawMesh(handles.hair, mat4TranslateScale(swayX * 0.2, 0, 0), vp, camPos, { roughness: 0.88 });
       },
-      renderHeadShell(vp, camPos, { alpha = 1.0 } = {}) {
-        gl.drawMesh(headMesh, mat4Identity(), vp, camPos, { alpha, roughness: 0.87, depthWrite: alpha >= 0.999 });
+      renderHeadShell(vp, camPos, { alpha = 1.0, cullFace = null } = {}) {
+        gl.drawMesh(headMesh, mat4Identity(), vp, camPos, {
+          alpha,
+          roughness: 0.87,
+          depthWrite: alpha >= 0.999,
+          cullFace,
+        });
       },
       dispose() {
-        gl.disposeMesh(headMesh); gl.disposeMesh(lipMesh); gl.disposeMesh(innerMesh);
+        gl.disposeMesh(headMesh); gl.disposeMesh(lipMesh); gl.disposeMesh(lipOutlineMesh); gl.disposeMesh(innerMesh);
         for (const h of Object.values(handles)) gl.disposeMesh(h);
         handles = {};
       },

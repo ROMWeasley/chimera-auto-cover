@@ -578,6 +578,7 @@ def test_frontend_static_assets_csp_and_dom_safety(tmp_path: Path) -> None:
         assert "/static/js/head_3d.js" in visited
         assert "/static/js/head_3d_gl.js" in visited
         assert "/static/js/head_3d_skins.js" in visited
+        assert "/static/js/head_3d_tract.js" in visited
 
         # Synced playback stage hooks replace duplicate native media controls.
         assert 'id="view-selector"' in html

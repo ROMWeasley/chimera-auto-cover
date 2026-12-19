@@ -14,6 +14,7 @@ import {
 } from "./head_anatomy.js";
 import { createGlRenderer, mat4LookAt, mat4Mul, mat4Perspective } from "./head_3d_gl.js";
 import { DEFAULT_3D_SKIN_ID, getHead3dSkin, resolveHead3dPalette } from "./head_3d_skins.js";
+import { createHead3dTract } from "./head_3d_tract.js";
 
 const DEFAULT_YAW = 1.05;
 const DEFAULT_PITCH = 0.08;
@@ -24,11 +25,15 @@ const SWAY_DECAY_SEC = 0.32;
 const BROW_DECAY_SEC = 0.24;
 const F0_LOW_HZ = 110.0;
 const F0_HIGH_HZ = 660.0;
+const SKIN_ALPHA_TRANSPARENT = 0.36;
+const SKIN_ALPHA_XRAY = 0.26;
 
 export function createHead3dView(container, { getAnatomyFn, skinId = DEFAULT_3D_SKIN_ID } = {}) {
   let skin = getHead3dSkin(skinId);
   let palette = resolveHead3dPalette();
   let longHair = readStoredLongHair();
+  let transparent = false;
+  let showXray = false;
   let autoRotate = false;
   let showHud = true;
   let visible = false;
@@ -38,10 +43,12 @@ export function createHead3dView(container, { getAnatomyFn, skinId = DEFAULT_3D_
   const mkToggle = (label, active) =>
     el("button", { type: "button", className: active ? "stage-head3d-toggle active" : "stage-head3d-toggle", "aria-pressed": active ? "true" : "false", textContent: label });
   const hairBtn = mkToggle("Hair & Lashes", longHair);
+  const transparentBtn = mkToggle("Transparent", false);
+  const xrayBtn = mkToggle("X-Ray", false);
   const rotBtn = mkToggle("Auto-rotate", false);
   const hudBtn = mkToggle("HUD", true);
   const resetBtn = el("button", { type: "button", className: "stage-head3d-toggle", textContent: "Reset" });
-  const bar = el("div", { className: "stage-head3d-bar" }, statusPill, el("div", { className: "stage-head3d-actions" }, hairBtn, rotBtn, hudBtn, resetBtn));
+  const bar = el("div", { className: "stage-head3d-bar" }, statusPill, el("div", { className: "stage-head3d-actions" }, hairBtn, transparentBtn, xrayBtn, rotBtn, hudBtn, resetBtn));
 
   const canvas = el("canvas", {
     className: "stage-head3d-canvas",
@@ -57,6 +64,7 @@ export function createHead3dView(container, { getAnatomyFn, skinId = DEFAULT_3D_
 
   let gl = null;
   let skinInst = null;
+  let tractInst = null;
   let width = 0;
   let height = 0;
   let dpr = 1;
@@ -87,6 +95,7 @@ export function createHead3dView(container, { getAnatomyFn, skinId = DEFAULT_3D_
     fallback.hidden = true;
     canvas.hidden = false;
     skinInst = skin.createInstance(gl);
+    tractInst = createHead3dTract(gl);
     return true;
   };
 
@@ -106,7 +115,7 @@ export function createHead3dView(container, { getAnatomyFn, skinId = DEFAULT_3D_
 
   const draw = () => {
     if (!visible || !gl || !skinInst || width <= 0 || height <= 0) return;
-    const { isPreview, frame, body } = stream.getRenderState(currentTime);
+    const { isPreview, frame, body, staticGeom } = stream.getRenderState(currentTime);
     const k = Number(body.scale) || 1.0;
     const lm = extractLandmarks(frame, body);
 
@@ -126,6 +135,10 @@ export function createHead3dView(container, { getAnatomyFn, skinId = DEFAULT_3D_
     const anim = { blink, browLift: browSmooth, swayX };
 
     skinInst.update({ body, frame, lm, anim, palette, longHair, isPreview });
+    if (transparent && tractInst) {
+      const tractTransform = typeof skin.getTractTransform === "function" ? skin.getTractTransform(k) : null;
+      tractInst.update({ body, frame, staticGeom, lm, palette, xray: showXray, tractTransform });
+    }
 
     const ty = (skin.targetY || 9.0) * k;
     const camDist = dist * lerp(0.82, 1.0, clamp((k - 0.72) / 0.28, 0, 1));
@@ -134,8 +147,14 @@ export function createHead3dView(container, { getAnatomyFn, skinId = DEFAULT_3D_
     const vp = mat4Mul(mat4Perspective(0.68, width / Math.max(1, height), 1.0, 140.0), mat4LookAt(camPos, [0, ty, 0]));
 
     gl.clear(palette.stageBg, palette.isDark);
-    skinInst.renderOpaque(vp, camPos);
-    skinInst.renderHeadShell(vp, camPos, { alpha: 1.0 });
+    skinInst.renderOpaque(vp, camPos, { transparent });
+    if (transparent && tractInst) {
+      tractInst.renderOpaque(vp, camPos);
+      tractInst.renderTranslucent(vp, camPos, { xray: showXray });
+      skinInst.renderHeadShell(vp, camPos, { alpha: showXray ? SKIN_ALPHA_XRAY : SKIN_ALPHA_TRANSPARENT, cullFace: "back" });
+    } else {
+      skinInst.renderHeadShell(vp, camPos, { alpha: 1.0 });
+    }
 
     const note = hzToNoteName(f0);
     hudTop.textContent = isPreview || f0 <= 0 ? "F0 --" : `F0 ${Math.round(f0)} Hz${note ? ` (${note})` : ""}`;
@@ -177,6 +196,24 @@ export function createHead3dView(container, { getAnatomyFn, skinId = DEFAULT_3D_
 
   hairBtn.addEventListener("click", () => writeStoredLongHair(!longHair));
   onLongHairChange((flag) => { longHair = flag; setToggle(hairBtn, flag); draw(); });
+  transparentBtn.addEventListener("click", () => {
+    transparent = !transparent;
+    if (!transparent && showXray) {
+      showXray = false;
+      setToggle(xrayBtn, false);
+    }
+    setToggle(transparentBtn, transparent);
+    draw();
+  });
+  xrayBtn.addEventListener("click", () => {
+    showXray = !showXray;
+    if (showXray && !transparent) {
+      transparent = true;
+      setToggle(transparentBtn, true);
+    }
+    setToggle(xrayBtn, showXray);
+    draw();
+  });
   rotBtn.addEventListener("click", () => { autoRotate = !autoRotate; setToggle(rotBtn, autoRotate); syncAuto(); });
   hudBtn.addEventListener("click", () => { showHud = !showHud; setToggle(hudBtn, showHud); hud.hidden = !showHud; });
   resetBtn.addEventListener("click", resetCam);
@@ -228,7 +265,7 @@ export function createHead3dView(container, { getAnatomyFn, skinId = DEFAULT_3D_
     e.preventDefault();
     draw();
   });
-  canvas.addEventListener("webglcontextlost", (e) => { e.preventDefault(); stopAuto(); gl = null; skinInst = null; fallback.hidden = false; });
+  canvas.addEventListener("webglcontextlost", (e) => { e.preventDefault(); stopAuto(); gl = null; skinInst = null; tractInst = null; fallback.hidden = false; });
   canvas.addEventListener("webglcontextrestored", () => { if (initGl()) { resize(); syncAuto(); } });
   if (typeof ResizeObserver === "function") new ResizeObserver(() => resize()).observe(canvas);
   if (window.matchMedia) {
