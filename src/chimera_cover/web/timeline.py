@@ -1,9 +1,11 @@
-"""Read-only playback timeline, streaming waveform peaks, and local attribution views."""
+"""Read-only playback timeline, cached waveform peaks, and local attribution views."""
 
 from __future__ import annotations
 
 import json
 import math
+import threading
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +19,40 @@ from chimera_cover.models import list_models
 DEFAULT_WAVEFORM_BARS = 240
 DEFAULT_PITCH_POINTS = 1200
 WAVEFORM_READ_BLOCK_FRAMES = 65_536
+WAVEFORM_CACHE_MAX_ENTRIES = 32
+
 _NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+_WAVEFORM_SOURCES: tuple[tuple[str, str], ...] = (
+    ("original", "audio_48k.wav"),
+    ("cover", "cover.wav"),
+    ("vocals", "vocals.wav"),
+    ("instrumental", "instrumental.wav"),
+    ("chimera_dry", "chimera_dry.wav"),
+)
+
+_WAVEFORM_LOCK = threading.Lock()
+_WAVEFORM_CACHE: OrderedDict[tuple[str, int, int, int], list[float]] = OrderedDict()
+
+
+def _is_regular_file(path: Path) -> bool:
+    """Reject symlinks so workspace readers never follow links outside the run dir."""
+    return path.is_file() and not path.is_symlink()
+
+
+def _waveform_cache_get(key: tuple[str, int, int, int]) -> list[float] | None:
+    with _WAVEFORM_LOCK:
+        value = _WAVEFORM_CACHE.get(key)
+        if value is not None:
+            _WAVEFORM_CACHE.move_to_end(key)
+        return value
+
+
+def _waveform_cache_put(key: tuple[str, int, int, int], value: list[float]) -> None:
+    with _WAVEFORM_LOCK:
+        _WAVEFORM_CACHE[key] = value
+        _WAVEFORM_CACHE.move_to_end(key)
+        while len(_WAVEFORM_CACHE) > WAVEFORM_CACHE_MAX_ENTRIES:
+            _WAVEFORM_CACHE.popitem(last=False)
 
 
 def _read_json_dict(path: Path) -> dict[str, Any] | None:
@@ -65,8 +100,17 @@ def _downsample_f0_track(
 
 
 def _compute_streaming_waveform_peaks(wav_path: Path, num_bars: int) -> list[float]:
-    if num_bars <= 0 or not wav_path.is_file() or wav_path.is_symlink():
+    if num_bars <= 0 or not _is_regular_file(wav_path):
         return []
+    # Key cache entries on mtime_ns and byte size so overwritten stems recompute cleanly.
+    try:
+        st = wav_path.stat()
+        cache_key = (str(wav_path.resolve()), st.st_mtime_ns, st.st_size, num_bars)
+    except OSError:
+        return []
+    cached = _waveform_cache_get(cache_key)
+    if cached is not None:
+        return cached
     try:
         with sf.SoundFile(str(wav_path), mode="r") as snd:
             total_frames = int(snd.frames)
@@ -90,9 +134,11 @@ def _compute_streaming_waveform_peaks(wav_path: Path, num_bars: int) -> list[flo
             max_peak = float(np.max(peaks))
             if max_peak > 0.0:
                 peaks = peaks / max_peak
-            return [round(float(p), 4) for p in peaks]
+            result = [round(float(p), 4) for p in peaks]
     except Exception:
         return []
+    _waveform_cache_put(cache_key, result)
+    return result
 
 
 def build_timeline(
@@ -114,6 +160,7 @@ def build_timeline(
             "chimera_f0": [],
             "original_f0": [],
             "waveform_peaks": [],
+            "waveform_peaks_by_source": {},
         }
 
     media_info = _read_json_dict(run_dir / "media_info.json")
@@ -191,7 +238,20 @@ def build_timeline(
                 "note_name": _midi_to_note_name(word_midi),
             })
 
-    waveform_src = run_dir / "cover.wav" if (run_dir / "cover.wav").is_file() else run_dir / "audio_48k.wav"
+    waveform_peaks_by_source: dict[str, list[float]] = {}
+    for source_key, filename in _WAVEFORM_SOURCES:
+        candidate = run_dir / filename
+        if _is_regular_file(candidate):
+            peaks = _compute_streaming_waveform_peaks(candidate, max_waveform_bars)
+            if peaks:
+                waveform_peaks_by_source[source_key] = peaks
+
+    # Preserve legacy single-array waveform_peaks (cover preferred over original).
+    waveform_peaks = (
+        waveform_peaks_by_source.get("cover")
+        or waveform_peaks_by_source.get("original")
+        or []
+    )
     return {
         "duration_sec": round(duration_sec, 4),
         "has_video": has_video,
@@ -201,7 +261,8 @@ def build_timeline(
         "phrases": phrases_out,
         "chimera_f0": chimera_f0,
         "original_f0": original_f0,
-        "waveform_peaks": _compute_streaming_waveform_peaks(waveform_src, max_waveform_bars),
+        "waveform_peaks": waveform_peaks,
+        "waveform_peaks_by_source": waveform_peaks_by_source,
     }
 
 

@@ -15,6 +15,7 @@ from typing import Any
 
 from chimera_cover.ingest import IngestError, MediaInfo, probe_media
 from chimera_cover.pipeline import CACHE_FILENAME
+from chimera_cover.web.anatomy import DEFAULT_ANATOMY_FPS, MAX_ANATOMY_FRAMES, build_anatomy
 from chimera_cover.web.timeline import (
     DEFAULT_PITCH_POINTS,
     DEFAULT_WAVEFORM_BARS,
@@ -411,6 +412,36 @@ class WorkspaceManager:
             resolved_language=self.infer_resolved_language(),
             max_waveform_bars=max_waveform_bars,
             max_pitch_points=max_pitch_points,
+        )
+
+    def build_anatomy(
+        self,
+        *,
+        start_sec: float | None = None,
+        end_sec: float | None = None,
+        fps: float = DEFAULT_ANATOMY_FPS,
+        max_frames: int = MAX_ANATOMY_FRAMES,
+        meta_only: bool = False,
+        include_grid: bool = True,
+        include_scope: bool = True,
+    ) -> dict[str, Any]:
+        """Resolve allowlisted chimera.tele (and optional song_ir.json) and export anatomy frames."""
+        tele_path, _mime, _playable = self.resolve_artifact("chimera.tele")
+        song_ir_path: Path | None = None
+        try:
+            song_ir_path, _ir_mime, _ir_playable = self.resolve_artifact("song_ir.json")
+        except FileNotFoundError:
+            song_ir_path = None
+        return build_anatomy(
+            tele_path,
+            song_ir_path=song_ir_path,
+            start_sec=start_sec,
+            end_sec=end_sec,
+            fps=fps,
+            max_frames=max_frames,
+            meta_only=meta_only,
+            include_grid=include_grid,
+            include_scope=include_scope,
         )
 
     def build_notices(self) -> dict[str, Any]:

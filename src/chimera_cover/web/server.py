@@ -39,6 +39,12 @@ from chimera_cover.web.config import (
     parse_remix_config,
     parse_synthesize_config,
 )
+from chimera_cover.web.anatomy import (
+    DEFAULT_ANATOMY_FPS,
+    MAX_ANATOMY_FPS,
+    MAX_ANATOMY_FRAMES,
+    MIN_ANATOMY_FPS,
+)
 from chimera_cover.web.jobs import JobConflictError, JobError, JobNotFoundError, JobRunner
 from chimera_cover.web.workspace import DEFAULT_MAX_UPLOAD_MIB, WorkspaceManager, sanitize_upload_filename
 
@@ -405,6 +411,29 @@ def create_app(
     @app.get("/api/workspace/timeline")
     async def get_workspace_timeline(_auth: None = Depends(require_session)) -> dict[str, Any]:
         return await run_in_threadpool(state.workspace.build_timeline)
+
+    @app.get("/api/workspace/anatomy")
+    async def get_workspace_anatomy(
+        start_sec: float | None = Query(default=None, ge=0.0),
+        end_sec: float | None = Query(default=None, ge=0.0),
+        fps: float = Query(default=DEFAULT_ANATOMY_FPS, ge=MIN_ANATOMY_FPS, le=MAX_ANATOMY_FPS),
+        max_frames: int = Query(default=MAX_ANATOMY_FRAMES, ge=1, le=MAX_ANATOMY_FRAMES),
+        meta_only: bool = Query(default=False),
+        include_grid: bool = Query(default=True),
+        include_scope: bool = Query(default=True),
+        _auth: None = Depends(require_session),
+    ) -> dict[str, Any]:
+        """Return windowed vocal-tract anatomy geometry derived from chimera.tele."""
+        return await run_in_threadpool(
+            state.workspace.build_anatomy,
+            start_sec=start_sec,
+            end_sec=end_sec,
+            fps=fps,
+            max_frames=max_frames,
+            meta_only=meta_only,
+            include_grid=include_grid,
+            include_scope=include_scope,
+        )
 
     def _stream_file_response(
         resolved: Path,
