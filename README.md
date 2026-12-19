@@ -4,6 +4,9 @@ Converts an audio or video file into a singing cover synthesized by the [CHIMERA
 
 Work in progress: the full audio/video-to-cover CLI (`cover`), individual pipeline stages, and the local Web Studio core UI (`web`: streaming upload, 8-stage pipeline inspector, instant Mix Console, model manager, and license notices) are implemented; the synced waveform/pitch-lyrics stage view is next.
 
+<img width="2038" height="1778" alt="chimera-cover-lightmode" src="https://github.com/user-attachments/assets/e7086ad9-65db-4f50-a5ce-da56fdbec5e2" />
+<img width="2038" height="1778" alt="chimera-cover-darkmode" src="https://github.com/user-attachments/assets/0b8c276c-96a4-48d7-853a-e91dc5261011" />
+
 ## Pipeline
 
 1. **Ingest:** Demux audio from local audio or video files via `ffmpeg` (`ingest.py`).
