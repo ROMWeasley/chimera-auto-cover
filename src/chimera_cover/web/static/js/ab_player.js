@@ -1,9 +1,25 @@
 /* Unified A/B playback controller, custom transport, view switcher, and sync loop. */
 
+import { getAnatomy } from "./api.js";
 import { el, formatDuration, setChildren } from "./dom.js";
+import { createHead2dView } from "./head_2d.js";
 import { createPitchLyricsView } from "./pitch_lyrics.js";
 import { resolveAvailableSources } from "./stage_basic.js";
 import { createWaveformView } from "./waveform.js";
+
+function hasTeleArtifact(workspace) {
+  if (!workspace || !Array.isArray(workspace.stages)) {
+    return false;
+  }
+  for (const stage of workspace.stages) {
+    for (const art of stage.artifacts || []) {
+      if (art.name === "chimera.tele") {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 const KEYBOARD_SEEK_STEP_SEC = 5.0;
 const SCRUB_STEPS = 1000;
@@ -115,7 +131,7 @@ function createTransportDom() {
 }
 
 export function createAbPlayer(els, { onStatusError = null } = {}) {
-  const { stageVideo, stageAudio, mediaViewport, stageWaveWrap, stageWaveCanvas, syncSlot, viewButtons } = els;
+  const { stageVideo, stageAudio, mediaViewport, stageWaveWrap, stageWaveCanvas, stageHead2dWrap, syncSlot, viewButtons } = els;
 
   const karaokeBlock = el("section", { className: "karaoke-block", "aria-label": "Synced lyrics and pitch contour" });
   const t = createTransportDom();
@@ -171,6 +187,9 @@ export function createAbPlayer(els, { onStatusError = null } = {}) {
   const stageWave = createWaveformView(stageWaveCanvas, { variant: "stage", onSeek: seekTo });
   const compactWave = createWaveformView(t.waveCanvas, { variant: "compact", onSeek: null });
   const pitchLyrics = createPitchLyricsView(karaokeBlock, { onSeek: seekTo });
+  const head2d = stageHead2dWrap ? createHead2dView(stageHead2dWrap, { getAnatomyFn: getAnatomy }) : null;
+
+  const isPlayingNow = () => Boolean(activeEl && !activeEl.paused && !activeEl.ended);
 
   const renderFrame = (timeOverride = null) => {
     const dur = getDuration();
@@ -184,6 +203,9 @@ export function createAbPlayer(els, { onStatusError = null } = {}) {
     compactWave.setProgress(cur, dur);
     if (!stageWaveWrap.hidden) {
       stageWave.setProgress(cur, dur);
+    }
+    if (head2d && currentView === "head2d") {
+      head2d.setTime(cur, isPlayingNow());
     }
     pitchLyrics.setTime(cur);
   };
@@ -230,6 +252,7 @@ export function createAbPlayer(els, { onStatusError = null } = {}) {
 
   const applyViewLayout = () => {
     const isFocus = currentView === "lyrics";
+    const isHead2d = currentView === "head2d";
     for (const btn of viewButtons) {
       const mode = btn.dataset.view;
       const selected = mode === currentView;
@@ -242,18 +265,27 @@ export function createAbPlayer(els, { onStatusError = null } = {}) {
 
     mediaViewport.hidden = isFocus;
     if (activeEl) {
-      stageVideo.hidden = isFocus || !activeIsVideo;
-      stageWaveWrap.hidden = isFocus || activeIsVideo;
+      stageVideo.hidden = isFocus || isHead2d || !activeIsVideo;
+      stageWaveWrap.hidden = isFocus || isHead2d || activeIsVideo;
     } else {
       stageVideo.hidden = true;
       stageWaveWrap.hidden = true;
     }
-    t.fullscreenBtn.hidden = !activeIsVideo || isFocus;
+    if (stageHead2dWrap) {
+      stageHead2dWrap.hidden = !isHead2d;
+    }
+    t.fullscreenBtn.hidden = !activeIsVideo || isFocus || isHead2d;
     pitchLyrics.setFocusMode(isFocus);
 
     if (!stageWaveWrap.hidden) {
       stageWave.resize();
       stageWave.setProgress(getCurrentTime(), getDuration());
+    }
+    if (head2d) {
+      head2d.setVisible(isHead2d);
+      if (isHead2d) {
+        head2d.setTime(getCurrentTime(), isPlayingNow());
+      }
     }
     pitchLyrics.resize();
   };
@@ -457,10 +489,24 @@ export function createAbPlayer(els, { onStatusError = null } = {}) {
       t.playBtn.disabled = true;
       t.scrubRange.disabled = true;
       stageWaveWrap.hidden = true;
+      if (stageHead2dWrap) {
+        stageHead2dWrap.hidden = true;
+      }
+      if (head2d) {
+        head2d.reset();
+      }
       t.fullscreenBtn.hidden = true;
       renderFrame(0);
       updatePlayButton();
       return;
+    }
+
+    if (head2d) {
+      head2d.setWorkspaceTelemetry({
+        runKey: `${ws.run_id || ""}:${state.mediaRevision}`,
+        hasTele: hasTeleArtifact(ws),
+      });
+      head2d.setVoicePreview(state.config && state.config.plan);
     }
 
     const sources = resolveAvailableSources(ws, state.mediaRevision);
@@ -530,10 +576,18 @@ export function createAbPlayer(els, { onStatusError = null } = {}) {
       pitchLyrics.setTimeline(timeline);
       renderFrame();
     },
+    syncVoicePreview(planCfg) {
+      if (head2d) {
+        head2d.setVoicePreview(planCfg);
+      }
+    },
     refreshTheme() {
       stageWave.refreshTheme();
       compactWave.refreshTheme();
       pitchLyrics.refreshTheme();
+      if (head2d) {
+        head2d.refreshTheme();
+      }
     },
     reset() {
       timeline = null;
@@ -542,6 +596,9 @@ export function createAbPlayer(els, { onStatusError = null } = {}) {
       stageWave.setPeaks([]);
       compactWave.setPeaks([]);
       pitchLyrics.setTimeline(null);
+      if (head2d) {
+        head2d.reset();
+      }
       updateVolumeControls();
       renderFrame(0);
     },

@@ -74,7 +74,7 @@ function buildSummaryCard(stageId, workspace, entry) {
     if (summary.suggested_body) {
       const f = Number(summary.suggested_body.female ?? 0).toFixed(2);
       const c = Number(summary.suggested_body.child ?? 0).toFixed(2);
-      pairs.push(["Suggested Body", `f=${f}, c=${c}`]);
+      pairs.push(["Suggested Tract", `light=${f}, compact=${c}`]);
     }
   } else if (stageId === "transcribe" && summary.segment_count != null) {
     pairs.push(["Detected Lang", (summary.detected_language || "?").toUpperCase()]);
@@ -262,21 +262,27 @@ function buildStageParams(stageId, state, actions) {
       { className: "details-content", hidden: !plan.manualBody },
       makeSliderField({
         id: "plan-female",
-        label: "Female Body Mix",
+        label: "Lighter Tract Mix",
         min: 0,
         max: 1,
         step: 0.05,
         value: plan.female,
-        onChange: (v) => (plan.female = v),
+        onChange: (v) => {
+          plan.female = v;
+          actions.syncTopQuickControls();
+        },
       }),
       makeSliderField({
         id: "plan-child",
-        label: "Child Body Mix",
+        label: "Compact Tract Mix",
         min: 0,
         max: 1,
         step: 0.05,
         value: plan.child,
-        onChange: (v) => (plan.child = v),
+        onChange: (v) => {
+          plan.child = v;
+          actions.syncTopQuickControls();
+        },
       })
     );
 
@@ -287,9 +293,10 @@ function buildStageParams(stageId, state, actions) {
       el(
         "div",
         { className: "details-content" },
-        makeCheckboxField("plan-manual-body", "Manual BodyMix override", plan.manualBody, (v) => {
+        makeCheckboxField("plan-manual-body", "Manual vocal-tract override", plan.manualBody, (v) => {
           plan.manualBody = v;
           bodySliders.hidden = !v;
+          actions.syncTopQuickControls();
         }),
         bodySliders,
         makeSliderField({

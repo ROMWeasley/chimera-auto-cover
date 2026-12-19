@@ -65,6 +65,7 @@ const els = {
   stageAudio: document.getElementById("stage-audio"),
   stageWaveWrap: document.getElementById("stage-wave-wrap"),
   stageWaveCanvas: document.getElementById("stage-wave-canvas"),
+  stageHead2dWrap: document.getElementById("stage-head2d-wrap"),
   syncSlot: document.getElementById("stage-sync-slot"),
   mediaEmptyNote: document.getElementById("media-empty-note"),
   drawer: document.getElementById("drawer"),
@@ -454,6 +455,7 @@ async function runPreflightOrWarn(kind, prepare, synthesize) {
 const actions = {
   syncTopQuickControls() {
     renderTopBar();
+    abPlayer.syncVoicePreview(state.config.plan);
   },
 
   openDrawer(mode) {
@@ -675,6 +677,7 @@ function bindEvents() {
   });
   els.quickVoice.addEventListener("change", (e) => {
     state.config.plan.voice_preset = e.target.value;
+    abPlayer.syncVoicePreview(state.config.plan);
     if (state.activeDrawer === "stage") renderDrawer();
   });
 

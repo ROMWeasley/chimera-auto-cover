@@ -572,10 +572,14 @@ def test_frontend_static_assets_csp_and_dom_safety(tmp_path: Path) -> None:
         assert "/static/js/ab_player.js" in visited
         assert "/static/js/waveform.js" in visited
         assert "/static/js/pitch_lyrics.js" in visited
+        assert "/static/js/head_2d.js" in visited
+        assert "/static/js/head_skins.js" in visited
 
         # Synced playback stage hooks replace duplicate native media controls.
         assert 'id="view-selector"' in html
+        assert 'data-view="head2d"' in html
         assert 'id="stage-wave-canvas"' in html
+        assert 'id="stage-head2d-wrap"' in html
         assert 'id="stage-sync-slot"' in html
         assert not re.search(r'<video\b[^>]*\bcontrols\b', html, re.IGNORECASE)
         assert not re.search(r'<audio\b[^>]*\bcontrols\b', html, re.IGNORECASE)

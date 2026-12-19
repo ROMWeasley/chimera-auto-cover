@@ -87,6 +87,17 @@ export function getTimeline() {
   return requestJson("/api/workspace/timeline");
 }
 
+export function getAnatomy(params = {}) {
+  const qs = new URLSearchParams();
+  for (const [key, val] of Object.entries(params)) {
+    if (val !== undefined && val !== null) {
+      qs.set(key, String(val));
+    }
+  }
+  const suffix = qs.toString();
+  return requestJson(suffix ? `/api/workspace/anatomy?${suffix}` : "/api/workspace/anatomy");
+}
+
 export function getModels() {
   return requestJson("/api/models");
 }

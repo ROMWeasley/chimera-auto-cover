@@ -91,6 +91,7 @@
             <div class="stage-controls-row">
               <div id="view-selector" class="segmented" role="tablist" aria-label="Stage view">
                 <button class="seg-btn active" data-view="stage" type="button" role="tab" aria-selected="true">Video Focus</button>
+                <button class="seg-btn" data-view="head2d" type="button" role="tab" aria-selected="false">2D Head</button>
                 <button class="seg-btn" data-view="lyrics" type="button" role="tab" aria-selected="false">Lyrics Focus</button>
               </div>
               <div id="source-selector" class="segmented" role="group" aria-label="Preview source">
@@ -119,6 +120,7 @@
             <div id="stage-wave-wrap" class="stage-wave-wrap" hidden>
               <canvas id="stage-wave-canvas" class="stage-wave-canvas" aria-label="Audio waveform. Click or drag to seek."></canvas>
             </div>
+            <div id="stage-head2d-wrap" class="stage-head2d-wrap" hidden></div>
             <p id="media-empty-note" class="media-empty-note" hidden></p>
           </div>
 
